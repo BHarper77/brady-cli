@@ -1,3 +1,16 @@
+# [1.18.0](https://github.com/BHarper77/brady-cli/compare/v1.17.0...v1.18.0) (2026-12-15)
+
+
+### Bug Fixes
+
+* **ralph:** tell agents not to spawn subagents ([66f7018](https://github.com/BHarper77/brady-cli/commit/66f70180814cab3e900f3313fbb65cc63b976b99))
+* **ralph:** verify completion signal against open sub-issues ([be7e05c](https://github.com/BHarper77/brady-cli/commit/be7e05c2204544291fdb6e46d3bc25e62e639072))
+
+
+### Features
+
+* **ralph:** run review before CI in post-ralph ([3d40e1b](https://github.com/BHarper77/brady-cli/commit/3d40e1bce48be2f42967e50e1022a86a26ec1c4b))
+
 # [1.17.0](https://github.com/BHarper77/brady-cli/compare/v1.16.0...v1.17.0) (2026-11-10)
 
 
