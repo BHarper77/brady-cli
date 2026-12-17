@@ -1,3 +1,10 @@
+# [1.19.0](https://github.com/BHarper77/brady-cli/compare/v1.18.0...v1.19.0) (2026-12-17)
+
+
+### Features
+
+* **ralph:** port from prototype reference when slice names one ([9722864](https://github.com/BHarper77/brady-cli/commit/97228645e7d6b97d267c20a8dc92cbe26f749bf3))
+
 # [1.18.0](https://github.com/BHarper77/brady-cli/compare/v1.17.0...v1.18.0) (2026-12-15)
 
 
