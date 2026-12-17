@@ -2,6 +2,7 @@
    - Find the highest priority issue to work on and work only on that issue. This should be the one YOU decide has the highest priority, not necessarily the first in the list.
 2. If there are **no open sub-issues**, you are done — emit the completion signal (see below) and stop. Do not invent work.
 3. Implement that one sub-issue end to end:
+   - If the sub-issue or parent has a `Prototype:` line, open that folder first and **port** it: keep its markup, classes, copy and states, and swap fixtures for real data and wiring. Write new markup only where the prototype has none.
    - Make the code changes for a thin vertical slice.
    - Test your change (run the project's tests / typecheck / build as appropriate).
    - Commit using the `/commit` skill.
