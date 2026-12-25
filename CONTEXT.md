@@ -26,6 +26,9 @@ An autonomous loop that re-spawns a fresh agent (`claude -p`) once per iteration
 One `brady ralph` invocation, start to finish: the **ralph loop** plus **post-ralph**. Made of iterations, each of which is one fresh agent session.
 _Avoid_: "session" for a run — a session is one iteration's agent transcript, and a run holds many.
 
+**Run worktree**:
+The dedicated git worktree a **run** works in under `--worktree`, so several **runs** can share one repo. One per **parent issue**, at `~/.brady/worktrees/<repo>/issue-<n>`: a re-run resumes the worktree and branch an earlier one left. Removed (branch kept) when the **outcome** is complete, kept otherwise. Opt-in, because a fresh worktree has no installed dependencies and only the gitignored files `.worktreeinclude` names.
+
 **Run log**:
 The one file a **run** leaves behind in the user's home directory, for reading after the fact by a person or by the `retro` skill. Holds the run's header (repo, branch, parent issue, models), one section per iteration with the agent's prose digest, stats, and the agent session id that locates its full transcript, and a closing **outcome**. Written as the run goes, so a run that dies still leaves one.
 

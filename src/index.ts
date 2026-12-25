@@ -69,6 +69,10 @@ program
   )
   .option("-b, --branch <name>", "Use this exact branch name (skip the namer)")
   .option("--budget <usd>", "Optional cost ceiling in USD (off by default)")
+  .option(
+    "-w, --worktree",
+    "Work in a dedicated git worktree, so several runs can share one repo",
+  )
   .action(ralph);
 
 program

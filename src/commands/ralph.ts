@@ -11,6 +11,16 @@ import {
   runTracked,
 } from "../ralph/iteration";
 import { confirmCompletion } from "../ralph/completion";
+import {
+  addWorktree,
+  copyIncludedFiles,
+  existingWorktreeBranch,
+  mainCheckout,
+  matchingDir,
+  removeWorktree,
+  worktreeNote,
+  worktreePath,
+} from "../ralph/linked-worktree";
 import { pushAndOpenPr } from "../ralph/pr";
 import { RunLogger, runLogPath } from "../ralph/log";
 import { describeOutcome, reviewLoop } from "../ralph/review";
@@ -27,6 +37,7 @@ type RalphOptions = {
   reviewWorkflow: string;
   branch?: string;
   budget?: string;
+  worktree?: boolean;
 };
 
 export async function ralph(issueArg: string, opts: RalphOptions) {
@@ -49,10 +60,20 @@ export async function ralph(issueArg: string, opts: RalphOptions) {
     }
   }
 
-  await ralphPreflight(issue, opts.ci && opts.review);
+  const reviewEnabled = opts.ci && opts.review;
+  await ralphPreflight(issue, reviewEnabled, opts.worktree === true);
 
-  const branch = opts.branch ?? (await nameBranch(issue));
-  checkoutBranch(branch);
+  // Before entering a worktree: its directory is named after the issue, not the repo.
+  const logPath = runLogPath(opts.worktree ? mainCheckout(process.cwd()) : process.cwd(), issue);
+
+  let branch: string;
+  let worktree: Worktree | undefined;
+  if (opts.worktree) {
+    ({ branch, worktree } = await enterWorktree(issue, opts.branch, reviewEnabled));
+  } else {
+    branch = opts.branch ?? (await nameBranch(issue));
+    checkoutBranch(branch);
+  }
 
   console.log(
     `\nralph: parent issue #${issue} on branch "${branch}" (max ${maxIterations} iterations${
@@ -64,7 +85,6 @@ export async function ralph(issueArg: string, opts: RalphOptions) {
       "If ANTHROPIC_API_KEY is set it wins and bills per-token — use --budget to cap that path.\n",
   );
 
-  const logPath = runLogPath(process.cwd(), issue);
   const logger = new RunLogger(logPath);
   logger.writeHeader({
     repoPath: process.cwd(),
@@ -82,7 +102,9 @@ export async function ralph(issueArg: string, opts: RalphOptions) {
     for (let i = 1; i <= maxIterations; i++) {
       console.log(`\n──────── iteration ${i}/${maxIterations} ────────`);
 
-      const prompt = RALPH_PROMPT.replaceAll("{{PARENT_ISSUE}}", String(issue));
+      const prompt =
+        (worktree ? worktreeNote(worktree.dir) : "") +
+        RALPH_PROMPT.replaceAll("{{PARENT_ISSUE}}", String(issue));
       const { completed } = await runTracked(`iteration ${i}`, prompt, ledger);
 
       if (completed && confirmCompletion(issue, ledger)) {
@@ -114,6 +136,7 @@ export async function ralph(issueArg: string, opts: RalphOptions) {
         printSummary(ledger);
         console.log(`\noutcome: ${outcome}`);
         logger.writeFooter(buildSummaryTable(ledger), outcome);
+        if (worktree) leaveWorktree(worktree, branch);
         return;
       }
 
@@ -165,6 +188,7 @@ function formatFlags(opts: RalphOptions): string {
     `--review-max-rounds ${opts.reviewMaxRounds}`,
     `--review-workflow ${opts.reviewWorkflow}`,
     opts.budget !== undefined ? `--budget ${opts.budget}` : undefined,
+    opts.worktree ? "--worktree" : undefined,
   ]
     .filter((f): f is string => f !== undefined)
     .join(" ");
@@ -186,8 +210,10 @@ function positiveInt(raw: string, flag: string): number {
  * `reviewEnabled` brings the review phase's skills forward into this check: that
  * phase is hours away behind the slices and CI, and a missing skill should cost
  * nothing rather than surface once the work is already done.
+ *
+ * `worktree` skips the clean-tree check: the run never touches this checkout.
  */
-async function ralphPreflight(issue: number, reviewEnabled: boolean) {
+async function ralphPreflight(issue: number, reviewEnabled: boolean, worktree: boolean) {
   // 1. Inside a git repo.
   if (
     spawnSync("git", ["rev-parse", "--is-inside-work-tree"], { stdio: "pipe" })
@@ -218,7 +244,7 @@ async function ralphPreflight(issue: number, reviewEnabled: boolean) {
   const porcelain = spawnSync("git", ["status", "--porcelain"], {
     encoding: "utf-8",
   });
-  if (porcelain.stdout.trim() !== "") {
+  if (!worktree && porcelain.stdout.trim() !== "") {
     console.error(
       "Error: working tree is not clean. Commit or stash your changes before running ralph.",
     );
@@ -285,14 +311,85 @@ function fallbackBranch(title: string, issue: number): string {
   return slug ? `feat/${slug}` : `feat/issue-${issue}`;
 }
 
-/** Create the branch, or check it out if it already exists (handles re-runs). */
-function checkoutBranch(branch: string) {
+/** A run's dedicated worktree, and the directory the run was started from. */
+type Worktree = { dir: string; startedFrom: string };
+
+/**
+ * Create the parent issue's worktree, or reuse the one an earlier run left, and
+ * move this process into it. Everything downstream (git, gh, claude, skill
+ * lookup) works from `process.cwd()`, so that move is all the isolation needs.
+ */
+async function enterWorktree(
+  issue: number,
+  requestedBranch: string | undefined,
+  reviewEnabled: boolean,
+): Promise<{ branch: string; worktree: Worktree }> {
+  const startedFrom = process.cwd();
+  try {
+    const dir = worktreePath(startedFrom, issue);
+    const existing = existingWorktreeBranch(startedFrom, dir);
+    if (existing && requestedBranch && existing !== requestedBranch) {
+      throw new Error(
+        `the worktree at ${dir} is on "${existing}", not "${requestedBranch}". Drop --branch to resume it, or remove it with \`git worktree remove\`.`,
+      );
+    }
+
+    const branch = existing ?? requestedBranch ?? (await nameBranch(issue));
+    if (!existing) {
+      assertBranchName(branch);
+      addWorktree(startedFrom, dir, branch);
+    }
+    console.log(
+      `${existing ? "Reusing" : "Created"} worktree ${dir} (removed when the run completes, kept if it stops early).`,
+    );
+
+    const copied = copyIncludedFiles(startedFrom, dir);
+    if (copied.length > 0) {
+      console.log(`Copied ${copied.length} file(s) matched by .worktreeinclude.`);
+    }
+
+    process.chdir(matchingDir(startedFrom, dir));
+    // Again, from here: preflight may have found skills that are not committed.
+    if (reviewEnabled) {
+      requireSkills(
+        [...REVIEW_SKILLS],
+        `the post-ralph review phase, run from the worktree (commit the skills or list them in .worktreeinclude),`,
+      );
+    }
+    return { branch, worktree: { dir, startedFrom } };
+  } catch (err) {
+    console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
+}
+
+/** Remove a completed run's worktree. Failing to is worth a warning, not a failed run. */
+function leaveWorktree(worktree: Worktree, branch: string) {
+  try {
+    // Windows cannot delete a directory a process is sitting in.
+    process.chdir(worktree.startedFrom);
+    removeWorktree(worktree.startedFrom, worktree.dir);
+    console.log(`\nRemoved worktree ${worktree.dir} (branch "${branch}" kept).`);
+  } catch (err) {
+    console.error(
+      `\nWarning: could not remove worktree ${worktree.dir}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
+
+/** Exit unless the branch is feat/<kebab-case>. */
+function assertBranchName(branch: string) {
   if (!/^feat\/[a-z0-9-]+$/.test(branch)) {
     console.error(
       `Error: branch "${branch}" must match feat/<kebab-case>.`,
     );
     process.exit(1);
   }
+}
+
+/** Create the branch, or check it out if it already exists (handles re-runs). */
+function checkoutBranch(branch: string) {
+  assertBranchName(branch);
 
   const exists =
     spawnSync("git", ["rev-parse", "--verify", branch], { stdio: "pipe" })
