@@ -70,6 +70,10 @@ program
   .option("-b, --branch <name>", "Use this exact branch name (skip the namer)")
   .option("--budget <usd>", "Optional cost ceiling in USD (off by default)")
   .option(
+    "--stacked",
+    "Open one PR per sub-issue, each stacked on the last (needs the github/gh-stack extension; with --no-ci the PRs stay drafts)",
+  )
+  .option(
     "-w, --worktree",
     "Work in a dedicated git worktree, so several runs can share one repo",
   )

@@ -4,6 +4,7 @@
 // watch, the same fix agent, and the same attempt cap.
 // ---------------------------------------------------------------------------
 
+import { spawnSync } from "child_process";
 import * as github from "../github";
 import RALPH_CI_PROMPT from "../ralph-ci-prompt.md";
 import { CiState, ciState, isCiCheck } from "./ci-state";
@@ -25,8 +26,9 @@ const CHECKS_APPEAR_TIMEOUT_MS = 2 * 60 * 1000;
 /**
  * Watch the branch's CI, dispatching a fresh fix-it iteration on every failure
  * until the checks go green. Each fix agent reads the failing logs, repairs the
- * code, and pushes; CI re-runs and we watch again. Exits the process if the
- * checks are still red after `maxAttempts` tries.
+ * code, and commits; the loop pushes, CI re-runs, and we watch again. Exits the
+ * process if the checks are still red after `maxAttempts` tries. Resolves to
+ * "none" when no checks ever reported, so nothing was verified.
  *
  * `reviewWorkflow` is the automated review's workflow file; its checks are
  * not counted as CI.
@@ -37,7 +39,7 @@ export async function watchAndFixCi(
   maxAttempts: number,
   ledger: Ledger,
   reviewWorkflow?: string,
-): Promise<void> {
+): Promise<"green" | "none"> {
   const reviewName = reviewWorkflow ? github.getWorkflowName(reviewWorkflow) : undefined;
 
   for (let i = 1; i <= maxAttempts; i++) {
@@ -45,7 +47,7 @@ export async function watchAndFixCi(
 
     if (verdict === "none") {
       note(ledger, "\nci: no CI checks configured — nothing to verify.");
-      return;
+      return "none";
     }
 
     if (verdict === "passing") {
@@ -53,7 +55,7 @@ export async function watchAndFixCi(
         ledger,
         `\n✓ ci: green on PR #${pr} (total $${ledger.totalCost.toFixed(4)}).`,
       );
-      return;
+      return "green";
     }
 
     note(ledger, `\nci: failing — dispatching fix iteration ${i}/${maxAttempts}.`);
@@ -62,13 +64,32 @@ export async function watchAndFixCi(
       .replaceAll("{{BRANCH}}", branch)
       .replaceAll("{{REVIEW_WORKFLOW}}", reviewName ?? reviewWorkflow ?? "automated review");
 
+    const before = headSha();
     await runTracked(`ci fix ${i}`, prompt, ledger);
+    if (headSha() !== before) pushBranch(branch, ledger);
+    else note(ledger, `ci: fix attempt ${i} produced no commit, so there is nothing to push.`);
     enforceBudget(ledger);
   }
 
   console.error(`\nStopping: CI still not green after ${maxAttempts} fix attempt(s).`);
   printSummary(ledger);
   ledger.logger?.writeFooter(buildSummaryTable(ledger), "ci still failing");
+  process.exit(1);
+}
+
+/** Current commit on the working branch, used to tell whether an agent committed. */
+function headSha(): string {
+  const result = spawnSync("git", ["rev-parse", "HEAD"], { encoding: "utf-8", stdio: "pipe" });
+  return result.status === 0 ? result.stdout.trim() : "";
+}
+
+/** Push the branch so the fix retriggers CI. */
+function pushBranch(branch: string, ledger: Ledger) {
+  const result = spawnSync("git", ["push", "origin", branch], { stdio: "inherit" });
+  if (result.status === 0) return;
+  note(ledger, `ci: failed to push branch "${branch}".`);
+  printSummary(ledger);
+  ledger.logger?.writeFooter(buildSummaryTable(ledger), "ci fix push failed");
   process.exit(1);
 }
 

@@ -37,6 +37,15 @@ export type ReviewContext = {
   ledger: Ledger;
   /** Run the CI watch/fix loop. Called each time the review settles. */
   settleCi: () => Promise<void>;
+  /** Set during a stack walk: scopes triage to the layer whose PR this is. */
+  layer?: {
+    /** The sub-issue the layer implements, when the loop could tell. */
+    subIssue?: number;
+    /** Whether a comment was already reported as a lower layer's. Its thread stays open on purpose. */
+    isCrossLayer: (commentId: number) => boolean;
+    /** Report a comment whose defect belongs to a lower layer, instead of fixing it here. */
+    onCrossLayer: (comment: github.PrReviewComment, reason: string) => void;
+  };
   /**
    * Stop after triage: print the verdicts, post no replies, change no code.
    * Exercises the judgement half of the loop — the part worth checking before
@@ -122,7 +131,9 @@ async function look(
     try {
       const reviewed =
         finished && sha !== undefined && github.listReviewsForSha(ctx.pr.number, sha).length > 0;
-      const comments = github.listOpenReviewComments(ctx.pr.number);
+      const comments = github
+        .listOpenReviewComments(ctx.pr.number)
+        .filter((c) => !ctx.layer?.isCrossLayer(c.id));
       if (finished && !reviewed) {
         note(ctx.ledger, "review: the workflow finished but left no review on this commit.");
       }
@@ -185,7 +196,18 @@ async function fixRound(
     throw error;
   }
   const judged = comments.map((c) => ({ comment: c, verdict: verdicts.get(c.id) }));
-  const valid = judged.filter((x) => x.verdict?.valid === true);
+  // A defect from a lower layer is reported for a person, its thread left open:
+  // fixing it here would put the fix in the wrong PR.
+  const isCrossLayer = (x: Judged) => ctx.layer !== undefined && x.verdict?.crossLayer === true;
+  const valid = judged.filter((x) => x.verdict?.valid === true && !isCrossLayer(x));
+  for (const { comment, verdict } of judged.filter(isCrossLayer)) {
+    const reason = verdict?.reason ?? "";
+    note(
+      ctx.ledger,
+      `⚠ review: ${comment.path}:${comment.line ?? "?"} belongs to a lower layer, left open — ${reason}`,
+    );
+    ctx.layer?.onCrossLayer(comment, reason);
+  }
 
   note(
     ctx.ledger,
@@ -217,13 +239,13 @@ async function fixRound(
   // round never re-triages a comment we have already answered.
   resolveThreads(
     ctx.ledger,
-    judged.filter((x) => x.verdict?.valid === false).map((x) => x.comment),
+    judged.filter((x) => x.verdict?.valid === false && !isCrossLayer(x)).map((x) => x.comment),
   );
 
   if (valid.length === 0) {
     note(
       ctx.ledger,
-      "\n✓ review: every comment was explained away — no changes needed.",
+      "\n✓ review: no comment needs a change on this PR.",
     );
     return { unanswered: [] };
   }
@@ -436,6 +458,21 @@ async function triage(
   return first.verdicts;
 }
 
+/** The triage prompt's extra section for a stack walk, or "" for a single PR. */
+function layerScope(ctx: ReviewContext): string {
+  if (!ctx.layer) return "";
+  const { subIssue } = ctx.layer;
+  const scope =
+    subIssue !== undefined
+      ? `This PR implements sub-issue #${subIssue}. Judge its comments against that sub-issue's own brief, with the parent issue as context rather than scope. Do not dismiss a genuine gap in what #${subIssue} was meant to deliver because a later sub-issue touches it: that one is a different PR.\n\n`
+      : "";
+  return `
+## This PR is one layer of a stack
+
+Parent issue #${ctx.parentIssue} is delivered as a stack of PRs, one sub-issue each, and this PR's diff is one layer of it. ${scope}When a comment points at a real defect whose root cause is in code a *lower* layer added, set \`"crossLayer": true\` on its verdict alongside \`"valid": true\`. Say so in your reply and leave the thread open. The loop reports it to a person instead of fixing it here.
+`;
+}
+
 /** One triage iteration over `comments`, read back through its verdicts file. */
 async function triageOnce(
   ctx: ReviewContext,
@@ -474,6 +511,7 @@ async function triageOnce(
         ? "\n**DRY RUN.** Write the verdicts file and nothing else. Do not post any reply to GitHub and do not resolve any thread — skip those steps of the instructions entirely. Judge exactly as you otherwise would; only the posting is suppressed.\n"
         : "",
     )
+    .replaceAll("{{LAYER_SCOPE}}", layerScope(ctx))
     .replaceAll("{{SKILL_DIR}}", skill.dir)
     // Last, so text inside the skill body is never mistaken for a placeholder.
     .replaceAll("{{SKILL_BODY}}", skill.body);

@@ -90,3 +90,16 @@ test("partitionForResolve: without a commit, only replied threads resolve", () =
   assert.deepEqual(r.resolve, [{ id: 2 }]);
   assert.deepEqual(r.leaveOpen, [{ id: 1 }]);
 });
+
+test("crossLayer is kept only when it is literally true", () => {
+  const raw = JSON.stringify({
+    verdicts: [
+      { commentId: 1, valid: true, crossLayer: true },
+      { commentId: 2, valid: true, crossLayer: "yes" },
+    ],
+  });
+  const parsed = parseVerdicts(raw, [1, 2]);
+  assert.ok(parsed.ok);
+  assert.equal(parsed.verdicts.get(1)?.crossLayer, true);
+  assert.equal(parsed.verdicts.get(2)?.crossLayer, undefined);
+});

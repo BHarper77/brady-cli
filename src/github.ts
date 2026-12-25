@@ -189,6 +189,90 @@ export function getIssueTitle(issue: number): string {
   }
 }
 
+// --- Stacked PRs (`gh stack`, github/gh-stack extension) --------------------
+
+/** Run a `gh stack` command non-interactively and return its exit code. */
+function runGhStack(...args: string[]): number | null {
+  return spawnSync("gh", ["stack", ...args], {
+    // No stdin: gh-stack opens an editor or prompts when it thinks it has a terminal.
+    stdio: ["ignore", "inherit", "inherit"],
+    env: { ...process.env, GH_PROMPT_DISABLED: "1" },
+  }).status;
+}
+
+/** Run a `gh stack` command, throwing when it fails. */
+function ghStack(...args: string[]) {
+  const status = runGhStack(...args);
+  if (status !== 0) throw new Error(`\`gh stack ${args.join(" ")}\` failed (exit ${status}).`);
+}
+
+/** Whether the `gh stack` extension is installed. */
+export function hasGhStackExtension(): boolean {
+  const result = spawnSync("gh", ["extension", "list"], { encoding: "utf-8", stdio: "pipe" });
+  return result.status === 0 && result.stdout.includes("github/gh-stack");
+}
+
+/** Start a stack on `base` whose bottom layer is the existing branch `branch`. */
+export function stackInit(base: string, branch: string) {
+  ghStack("init", "--base", base, branch);
+}
+
+/** Add a layer branch on top of the current stack and check it out. */
+export function stackAddLayer(branch: string) {
+  ghStack("add", branch);
+}
+
+/** Push every layer, opening a draft PR for any that has none. */
+export function stackSubmitDrafts() {
+  ghStack("submit", "--auto");
+}
+
+/** gh-stack's exit code for a rebase that hit a conflict. */
+const STACK_CONFLICT = 3;
+
+/** Whether the checked-out branch belongs to a stack gh-stack knows about. */
+export function inStack(): boolean {
+  return spawnSync("gh", ["stack", "view", "--json"], { stdio: "ignore" }).status === 0;
+}
+
+/**
+ * Rebase the layers above the checked-out one onto it, locally: nothing is
+ * pushed, so no CI runs. False on a conflict, which is rolled back, leaving
+ * every branch as it was.
+ */
+export function stackRebaseUpstack(): boolean {
+  const status = runGhStack("rebase", "--upstack", "--no-trunk");
+  if (status === 0) return true;
+  if (status !== STACK_CONFLICT) {
+    throw new Error(`\`gh stack rebase\` failed (exit ${status}).`);
+  }
+  runGhStack("rebase", "--abort");
+  return false;
+}
+
+/** Push every layer. */
+export function stackPush() {
+  ghStack("push");
+}
+
+/** Mark a branch's draft PR ready for review. */
+export function markPrReady(branch: string) {
+  const result = spawnSync("gh", ["pr", "ready", branch], { stdio: "inherit" });
+  if (result.status !== 0) throw new Error(`\`gh pr ready ${branch}\` failed.`);
+}
+
+/** Replace a PR's title and body. */
+export function describePr(pr: number, title: string, body: string) {
+  const result = spawnSync(
+    "gh",
+    ["api", "-X", "PATCH", `repos/{owner}/{repo}/pulls/${pr}`, "-f", `title=${title}`, "-f", `body=${body}`],
+    { encoding: "utf-8", stdio: "pipe" },
+  );
+  if (result.status !== 0) {
+    throw new Error(`could not update PR #${pr}: ${result.stderr?.trim() ?? ""}`);
+  }
+}
+
 // --- Pull requests + CI in the current repo --------------------------------
 
 /** The open PR for a branch, or undefined if none exists. */
@@ -338,7 +422,9 @@ export function getWorkflowRunForSha(
   }
 
   // gh lists newest first, so the first match is the latest attempt for the sha.
-  const run = runs.find((r) => r.headSha === sha);
+  // A skipped run reviewed nothing: it is what a draft guard leaves behind, and
+  // the real run follows on the same sha once the PR is marked ready.
+  const run = runs.find((r) => r.headSha === sha && r.conclusion !== "skipped");
   if (!run) return { status: "missing" };
   if (run.status !== "completed") return { status: "running" };
   return { status: "completed", conclusion: run.conclusion };

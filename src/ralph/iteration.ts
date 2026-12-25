@@ -63,6 +63,8 @@ export type Ledger = {
   budget?: number;
   stats: IterationStat[];
   logger?: RunLogger;
+  /** Extra section for the end-of-run summary, read whenever and however the run ends. */
+  summaryExtra?: () => string;
 };
 
 export type RunOptions = {
@@ -204,8 +206,13 @@ export function enforceBudget(ledger: Ledger) {
   }
 }
 
-/** Build the aligned per-iteration table as a single string. */
+/** The per-iteration table, plus the run's extra section if it has one. */
 export function buildSummaryTable(ledger: Ledger): string {
+  return [buildIterationTable(ledger), ledger.summaryExtra?.() ?? ""].filter(Boolean).join("\n\n");
+}
+
+/** Build the aligned per-iteration table as a single string. */
+function buildIterationTable(ledger: Ledger): string {
   const stats = ledger.stats;
   if (stats.length === 0) return "";
 

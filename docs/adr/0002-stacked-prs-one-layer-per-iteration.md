@@ -1,6 +1,6 @@
 # Open one stacked PR per ralph iteration (`--stacked`)
 
-`brady ralph <issue> --stacked` opens one PR per loop iteration, each layered on the one below, instead of a single PR containing every slice. The **ralph loop** owns all stack mechanics; the agent does code and commit only. Post-ralph becomes a **stack walk** — a bottom-up traversal running the full CI-then-review sequence against each layer's own PR.
+`brady ralph <issue> --stacked` opens one PR per loop iteration, each layered on the one below, instead of a single PR containing every slice. The **ralph loop** owns all stack mechanics; the agent does code and commit only. Post-ralph becomes a **stack walk** — a bottom-up traversal running the full post-ralph sequence (review, then CI) against each layer's own PR.
 
 ## Status
 
@@ -19,12 +19,15 @@ The repos ralph runs against also post an **automated review** per PR (`claude-c
 - **Layer branches are positional** (`feat/foo-01`, `feat/foo-02`, …). `gh stack add` creates the branch *before* the agent runs, so a descriptive name is not knowable in time; PR titles carry the meaning.
 - **Layers are submitted as drafts during the build**, and the **stack walk** marks each ready as it arrives. Combined with an `if: github.event.pull_request.draft == false` guard on the review job, each layer is reviewed exactly once instead of once per push of the layers beneath it — turning O(N²) review runs into N.
 - **The walk runs bottom-up, after the whole stack is built**, never interleaved with the loop. Bottom-up so each layer is reviewed against a base already carrying the fixes below it.
-- **CI is watched per layer**, not only on the top layer, plus one final top-layer settle as the whole-stack gate.
+- **CI is watched per layer**, not only on the top layer. Every layer's fixes are rebased into the layers above before the walk moves up, so the top layer's own CI is the whole-stack gate.
 - **The layer → sub-issue mapping is derived in TypeScript**, by diffing open sub-issues before and after each iteration. Triage is then scoped to that layer's sub-issue, with the parent brief as context rather than scope.
 - **A review comment whose defect originates in a lower layer is reported, not routed.** It is printed in the summary for a human.
 - **No agent pushes, in either mode.** `ralph-ci-prompt.md` becomes commit-only, matching `ralph-review-fix-prompt.md`; the loop owns every push.
 - **Completion is checked in TypeScript before creating a layer**, so a no-work iteration leaves no empty branch dangling. `<promise>COMPLETE</promise>` stays as a secondary stop.
 - **A layer that receives no commit is a hard stop**, as is a layer that exhausts its CI budget — both abort the walk with a printed summary of layer state.
+- **The bottom layer branches from HEAD**, as a single-PR run does; `gh stack init` alone would use the local default branch. Its branch is created with git, then adopted.
+- **The rebase is an explicit `gh stack rebase --upstack --no-trunk`, and local.** Neither `gh stack push` nor `submit` rebases. A push is what triggers CI, so each layer is pushed only when the walk reaches it, not once per layer settled below. A run that stops early pushes the rest on its way out, because GitHub only merges a stack with linear history. A conflict is rolled back and stops the walk.
+- **A stopped run resumes** when the same command is run again. Its state (layers, sub-issue mapping, walk position) is a JSON file in the shared git directory, deleted on completion. Neither GitHub nor `gh stack` records the mapping, and by the walk no sub-issue is open to re-derive it from.
 - **`--stacked` is a `ralph`-only flag.** `brady ralph-review` stays single-PR.
 
 ## Considered Options
@@ -35,14 +38,14 @@ The repos ralph runs against also post an **automated review** per PR (`claude-c
 - **Submit layers with `--open` so human reviewers can start early** — rejected. The early-start property is real for humans but worthless for an automated reviewer, since nothing acts on its feedback until post-ralph anyway, and it costs O(N²) review runs.
 - **Review each layer immediately after its iteration** — rejected; `gh stack submit` pushes every branch, so an in-flight round would be reading a head sha a later submit has moved, and review fixes would race the next iteration for the working tree.
 - **Top-layer-only CI watching** — rejected. It was justified when review was not per-layer ("N watchers multiply run time"), but the walk already blocks per layer for the review, so per-layer CI costs no extra wall-clock. It also fixes a correctness problem, not just tidiness: a fault in layer 2 repaired on layer N leaves layer 2's own PR red and merged first.
-- **Persist the layer → sub-issue mapping so the walk can be resumed** — rejected for v1; it drags persisted state into a design that has none.
+- **Persist the layer → sub-issue mapping so the walk can be resumed** — first rejected, to keep the design free of persisted state; since adopted. Runs do stop early (red CI, a conflict, Ctrl+C), and a stopped walk left every remaining PR to be finished by hand.
 - **Route a cross-layer fix down to the layer that owns it** — rejected for v1; it reopens a layer the walk has finished and turns the walk into a resumable state machine.
 
 ## Consequences
 
-- **A fix on a layer rebases and force-pushes every layer above it.** This is inherent to stacked PRs. The blast radius is bounded by the loop already batching one push per review round rather than per comment, so an N-layer stack does at most N rebases.
+- **A fix on a layer rebases every layer above it**, but each is force-pushed, and so re-runs CI, only when the walk reaches it.
 - **N CI runs instead of one**, so N× the Actions minutes. Accepted: a red lower layer is a correctness problem where a wasted Actions minute is not.
 - **`--stacked` depends on a convention in the repo under test** — the draft guard on the review job. Without it the feature still works, just expensively, so the preflight warns rather than fails.
-- **An interrupted stacked run cannot be resumed.** Layers are pushed incrementally, so an aborted run leaves real PRs on GitHub, and there is no `ralph-review --stacked` to re-enter with. The printed layer summary is the entire recovery mechanism, which is why it must list the layer PR URLs.
+- **While a walk runs, the PRs above the current layer are out of date on GitHub.** A hard kill leaves them so; resuming, or `gh stack push`, fixes it.
 - **Default-mode behaviour is no longer byte-for-byte unchanged**: CI fix commits are now pushed by TypeScript rather than by the agent. This is a deliberate, separate change, not a side effect of `--stacked`.
 - **Uncommitted work an agent leaves behind is swept into the next layer**, since the next `gh stack add` carries the dirty tree forward. The prompt must instruct the agent to leave a clean tree.

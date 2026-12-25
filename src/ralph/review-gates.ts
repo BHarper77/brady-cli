@@ -10,6 +10,8 @@ export type Verdict = {
   reason: string;
   /** Label shared by comments that need the same change. Absent: stands alone. */
   group?: string;
+  /** Stack walk only: the defect belongs to a lower layer. Reported, not fixed. */
+  crossLayer?: boolean;
 };
 
 export type ParsedVerdicts =
@@ -48,6 +50,7 @@ export function parseVerdicts(
     valid?: unknown;
     reason?: unknown;
     group?: unknown;
+    crossLayer?: unknown;
   }[]) {
     if (typeof v?.commentId !== "number" || typeof v.valid !== "boolean") continue;
     if (!wanted.has(v.commentId)) continue;
@@ -57,6 +60,7 @@ export function parseVerdicts(
       valid: v.valid,
       reason: typeof v.reason === "string" ? v.reason : "",
       group,
+      ...(v.crossLayer === true ? { crossLayer: true } : {}),
     });
   }
 

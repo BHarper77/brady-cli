@@ -4,6 +4,7 @@ Follow the **`review-triage` instructions** at the end of this prompt, as writte
 
 The sections below are the loop's additions to those instructions, not a replacement for them. Where they conflict, the loop's additions win.
 {{MODE_BANNER}}
+{{LAYER_SCOPE}}
 
 ## The comments to triage
 
