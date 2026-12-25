@@ -1,3 +1,11 @@
+## [1.22.1](https://github.com/BHarper77/brady-cli/compare/v1.22.0...v1.22.1) (2026-12-25)
+
+
+### Bug Fixes
+
+* **ralph:** stop when GitHub never starts a CI job ([eb1e983](https://github.com/BHarper77/brady-cli/commit/eb1e9838146cf39ebdecb72277aedc8690fb766b))
+* ship only the bundle to npm ([6ffe44e](https://github.com/BHarper77/brady-cli/commit/6ffe44e95dff5663d352336f67a1d9574e7156f7))
+
 # [1.22.0](https://github.com/BHarper77/brady-cli/compare/v1.21.0...v1.22.0) (2026-12-25)
 
 
