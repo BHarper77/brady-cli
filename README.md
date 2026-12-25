@@ -64,12 +64,31 @@ You'll still be prompted for the destination directory (`.claude/skills/` or `.a
 
 ---
 
+### `brady ralph <issue>`
+
+Work a parent issue's sub-issues autonomously, one fresh `claude -p` per iteration, then open and settle the PR. See `brady ralph --help` for all options.
+
+To run several loops in one repo at once, pass `--worktree` in each terminal:
+
+```sh
+brady ralph 12 --worktree
+brady ralph 15 --worktree
+```
+
+- Each run gets its own worktree at `~/.brady/worktrees/<repo>/issue-<n>`. New branches start from your current `HEAD`; your checkout is untouched and may be dirty.
+- The worktree is removed when the run completes (the branch stays). If the run stops early it is kept, and re-running the same command resumes it. Commit or discard any uncommitted changes there first.
+- Gitignored files such as `.env` are not in a new worktree. List them in a `.worktreeinclude` file (gitignore syntax) at the repo root to have them copied in. The agent installs dependencies itself.
+- Don't run the same issue twice at once: both would share a worktree.
+
+---
+
 ### `brady ralph <issue> --stacked`
 
 Open one PR per sub-issue, each stacked on the last, instead of one PR for the whole parent issue. The PRs are built as drafts, then reviewed and brought to green bottom-up. You merge them.
 
 - Needs `gh extension install github/gh-stack`.
 - The repo's review workflow should skip drafts and trigger on `ready_for_review`; ralph warns if it doesn't.
+- Combines with `--worktree`. Remove a stopped run's worktree before starting that issue again. A completed run's worktree takes the local stack tracking with it: `gh stack checkout <pr>` brings it back.
 - A stopped stacked run can't be resumed. The summary lists each layer's PR and where it stopped.
 
 ---

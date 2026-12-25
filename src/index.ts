@@ -73,6 +73,10 @@ program
     "--stacked",
     "Open one PR per sub-issue, each stacked on the last (needs the github/gh-stack extension; with --no-ci the PRs stay drafts)",
   )
+  .option(
+    "-w, --worktree",
+    "Work in a dedicated git worktree, so several runs can share one repo",
+  )
   .action(ralph);
 
 program
