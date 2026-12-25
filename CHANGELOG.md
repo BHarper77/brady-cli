@@ -1,3 +1,12 @@
+# [1.22.0](https://github.com/BHarper77/brady-cli/compare/v1.21.0...v1.22.0) (2026-12-25)
+
+
+### Features
+
+* **ralph:** build a stack of draft PRs, one layer per iteration (--stacked) ([b817347](https://github.com/BHarper77/brady-cli/commit/b817347d3a4e138c1b73316d2c6d7191dc4e1df4))
+* **ralph:** scope review triage to the layer being walked ([b91e322](https://github.com/BHarper77/brady-cli/commit/b91e32276deffa3410ea3822142074fa1d58825c))
+* **ralph:** walk the stack bottom-up for CI and review ([29aca90](https://github.com/BHarper77/brady-cli/commit/29aca90dea7be46440d5672d0b33809886bc68f5))
+
 # [1.21.0](https://github.com/BHarper77/brady-cli/compare/v1.20.0...v1.21.0) (2026-12-25)
 
 
