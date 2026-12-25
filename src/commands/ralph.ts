@@ -23,7 +23,7 @@ import {
 } from "../ralph/linked-worktree";
 import { pushAndOpenPr } from "../ralph/pr";
 import { RunLogger, runLogPath } from "../ralph/log";
-import { ReviewOutcome, reviewLoop } from "../ralph/review";
+import { describeOutcome, reviewLoop } from "../ralph/review";
 import RALPH_PROMPT from "../ralph-prompt.md";
 import { requireSkills } from "../skills";
 import packageJson from "../../package.json";
@@ -118,6 +118,7 @@ export async function ralph(issueArg: string, opts: RalphOptions) {
           logger.writeFooter(buildSummaryTable(ledger), "pr failed");
           process.exit(1);
         }
+        let outcome = "complete";
         if (opts.ci) {
           const review = await postRalph(branch, pr, issue, ledger, {
             ciMaxIterations,
@@ -125,14 +126,16 @@ export async function ralph(issueArg: string, opts: RalphOptions) {
             reviewMaxRounds,
             reviewWorkflow: opts.reviewWorkflow,
           });
-          if (review === "aborted") {
+          outcome = describeOutcome(review);
+          if (review?.outcome === "aborted") {
             printSummary(ledger);
-            logger.writeFooter(buildSummaryTable(ledger), "review aborted");
+            logger.writeFooter(buildSummaryTable(ledger), outcome);
             process.exit(1);
           }
         }
         printSummary(ledger);
-        logger.writeFooter(buildSummaryTable(ledger), "complete");
+        console.log(`\noutcome: ${outcome}`);
+        logger.writeFooter(buildSummaryTable(ledger), outcome);
         if (worktree) leaveWorktree(worktree, branch);
         return;
       }
@@ -402,9 +405,9 @@ function checkoutBranch(branch: string) {
 
 /**
  * Everything that happens once the slices are done and the PR is open: work the
- * automated review's comments, then get CI green. Review goes first because its
- * fixes change the code and so invalidate any earlier CI result; CI last makes
- * it the gate on what actually merges. Both phases spend against the same
+ * automated review's comments until none are open, then get CI green. Review
+ * goes first because its fixes change the code and so invalidate any earlier CI
+ * result; CI fixes that push are reviewed in turn. Both phases spend against the same
  * ledger, so `--budget` still bounds the run as a whole.
  */
 async function postRalph(
@@ -418,7 +421,7 @@ async function postRalph(
     reviewMaxRounds: number;
     reviewWorkflow: string;
   },
-): Promise<ReviewOutcome | undefined> {
+): Promise<Awaited<ReturnType<typeof reviewLoop>> | undefined> {
   console.log(`\n──────── post-ralph: PR #${pr.number} ────────`);
   console.log(pr.url);
 
@@ -437,7 +440,7 @@ async function postRalph(
     workflow: opts.reviewWorkflow,
     maxRounds: opts.reviewMaxRounds,
     ledger,
-    // The review loop settles CI itself, once, after its last round.
+    // The review loop settles CI itself, and reviews whatever CI fixes push.
     settleCi,
   });
 }
