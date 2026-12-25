@@ -191,16 +191,19 @@ export function getIssueTitle(issue: number): string {
 
 // --- Stacked PRs (`gh stack`, github/gh-stack extension) --------------------
 
-/** Run a `gh stack` command non-interactively; throws when it fails. */
-function ghStack(...args: string[]) {
-  const result = spawnSync("gh", ["stack", ...args], {
+/** Run a `gh stack` command non-interactively and return its exit code. */
+function runGhStack(...args: string[]): number | null {
+  return spawnSync("gh", ["stack", ...args], {
     // No stdin: gh-stack opens an editor or prompts when it thinks it has a terminal.
     stdio: ["ignore", "inherit", "inherit"],
     env: { ...process.env, GH_PROMPT_DISABLED: "1" },
-  });
-  if (result.status !== 0) {
-    throw new Error(`\`gh stack ${args.join(" ")}\` failed (exit ${result.status}).`);
-  }
+  }).status;
+}
+
+/** Run a `gh stack` command, throwing when it fails. */
+function ghStack(...args: string[]) {
+  const status = runGhStack(...args);
+  if (status !== 0) throw new Error(`\`gh stack ${args.join(" ")}\` failed (exit ${status}).`);
 }
 
 /** Whether the `gh stack` extension is installed. */
@@ -224,20 +227,31 @@ export function stackSubmitDrafts() {
   ghStack("submit", "--auto");
 }
 
+/** gh-stack's exit code for a rebase that hit a conflict. */
+const STACK_CONFLICT = 3;
+
+/** Whether the checked-out branch belongs to a stack gh-stack knows about. */
+export function inStack(): boolean {
+  return spawnSync("gh", ["stack", "view", "--json"], { stdio: "ignore" }).status === 0;
+}
+
 /**
- * Rebase the layers above the checked-out one onto it, then push them. The
- * rebase is separate because neither push nor submit does it. A conflict is
- * rolled back, so the branches are left as they were.
+ * Rebase the layers above the checked-out one onto it, locally: nothing is
+ * pushed, so no CI runs. False on a conflict, which is rolled back, leaving
+ * every branch as it was.
  */
-export function stackRestack() {
-  try {
-    ghStack("rebase", "--upstack", "--no-trunk");
-  } catch (error) {
-    spawnSync("gh", ["stack", "rebase", "--abort"], { stdio: "ignore" });
-    throw new Error(
-      `could not rebase the layers above onto this layer's fixes, likely a conflict. Rebase was rolled back; run \`gh stack rebase --upstack --no-trunk\` to resolve it. ${String(error)}`,
-    );
+export function stackRebaseUpstack(): boolean {
+  const status = runGhStack("rebase", "--upstack", "--no-trunk");
+  if (status === 0) return true;
+  if (status !== STACK_CONFLICT) {
+    throw new Error(`\`gh stack rebase\` failed (exit ${status}).`);
   }
+  runGhStack("rebase", "--abort");
+  return false;
+}
+
+/** Push every layer. */
+export function stackPush() {
   ghStack("push");
 }
 
@@ -276,16 +290,17 @@ export function getPrForBranch(
   }
 }
 
-/** The sha currently at the head of a branch's PR, or undefined if unreadable. */
-export function getPrHeadSha(branch: string): string | undefined {
-  try {
-    return execSync(`gh pr view ${branch} --json headRefOid -q .headRefOid`, {
-      encoding: "utf-8",
-      stdio: "pipe",
-    }).trim();
-  } catch {
-    return undefined;
-  }
+/**
+ * The sha a branch points at on the remote, or undefined if unreadable. Asks
+ * git rather than the PR, whose head can lag for a moment after a push.
+ */
+export function getRemoteHeadSha(branch: string): string | undefined {
+  const result = spawnSync("git", ["ls-remote", "origin", `refs/heads/${branch}`], {
+    encoding: "utf-8",
+    stdio: "pipe",
+  });
+  if (result.status !== 0) return undefined;
+  return result.stdout.split(/\s/)[0] || undefined;
 }
 
 /** The repo's default branch, e.g. "main". */
@@ -368,9 +383,10 @@ export function getWorkflowName(file: string): string | undefined {
 // --- Automated PR reviews ---------------------------------------------------
 //
 // The review is posted by a GitHub Actions workflow as a *native* PR review:
-// a body plus line-anchored review comments. Everything here is scoped to one
-// head sha, so a review left on an earlier push is never mistaken for the
-// review of the code we just pushed.
+// a body plus line-anchored review comments. Whether a push has been reviewed
+// is asked per head sha, so an earlier push's review is never mistaken for it.
+// Comments are read per PR: one left on an earlier push stays open until its
+// thread is resolved.
 
 /** A workflow run's state, as far as the review wait cares. */
 export type WorkflowRunState =
@@ -423,65 +439,94 @@ export type PrReview = {
   author: string;
 };
 
-/** A line-anchored comment belonging to a review. */
+/** The line-anchored comment that opened a review thread. */
 export type PrReviewComment = {
   id: number;
-  reviewId: number;
   path: string;
   line: number | null;
   body: string;
   url: string;
-  /**
-   * GraphQL node id of the thread this comment opened — the handle needed to
-   * resolve it. Undefined when the thread could not be looked up.
-   */
-  threadId?: string;
+  /** GraphQL node id of the thread: the handle needed to resolve it. */
+  threadId: string;
 };
 
-/** A review thread, keyed by the database id of the comment that opened it. */
-type ReviewThread = { threadId: string; commentIds: number[]; resolved: boolean };
-
-/**
- * Every review thread on the PR, with its resolution state. Threads are a
- * GraphQL-only concept: the REST comment payload knows nothing about whether
- * its conversation has been resolved.
- */
-export function listReviewThreads(pr: number): ReviewThread[] {
-  const { owner, name } = currentRepo();
-  const data = ghGraphql<{
-    repository: {
-      pullRequest: {
-        reviewThreads: {
-          nodes: {
-            id: string;
-            isResolved: boolean;
-            comments: { nodes: { databaseId: number }[] };
-          }[];
-        };
+type GhThreadPage = {
+  repository: {
+    pullRequest: {
+      reviewThreads: {
+        pageInfo: { hasNextPage: boolean; endCursor: string | null };
+        nodes: {
+          id: string;
+          isResolved: boolean;
+          comments: {
+            nodes: {
+              databaseId: number;
+              state: string;
+              path: string;
+              line: number | null;
+              originalLine: number | null;
+              body: string;
+              url: string;
+            }[];
+          };
+        }[];
       };
     };
-  }>(
-    `query($owner: String!, $name: String!, $pr: Int!) {
-      repository(owner: $owner, name: $name) {
-        pullRequest(number: $pr) {
-          reviewThreads(first: 100) {
-            nodes {
-              id
-              isResolved
-              comments(first: 100) { nodes { databaseId } }
+  };
+};
+
+/**
+ * The opening comment of every unresolved thread on the PR, whichever push it
+ * was left on. Threads are a GraphQL-only concept: the REST comment payload
+ * does not say whether its conversation has been resolved. Throws when GitHub
+ * cannot be read, since "unreadable" must not pass for "nothing open".
+ */
+export function listOpenReviewComments(pr: number): PrReviewComment[] {
+  const { owner, name } = currentRepo();
+  const open: PrReviewComment[] = [];
+  let after: string | null = null;
+
+  do {
+    const page: GhThreadPage = ghGraphql<GhThreadPage>(
+      `query($owner: String!, $name: String!, $pr: Int!, $after: String) {
+        repository(owner: $owner, name: $name) {
+          pullRequest(number: $pr) {
+            reviewThreads(first: 100, after: $after) {
+              pageInfo { hasNextPage endCursor }
+              nodes {
+                id
+                isResolved
+                comments(first: 1) {
+                  nodes { databaseId state path line originalLine body url }
+                }
+              }
             }
           }
         }
-      }
-    }`,
-    { owner, name, pr: String(pr) },
-  );
+      }`,
+      { owner, name, pr: String(pr), ...(after ? { after } : {}) },
+    );
+    const { nodes, pageInfo } = page.repository.pullRequest.reviewThreads;
 
-  return data.repository.pullRequest.reviewThreads.nodes.map((t) => ({
-    threadId: t.id,
-    resolved: t.isResolved,
-    commentIds: t.comments.nodes.map((c) => c.databaseId),
-  }));
+    for (const thread of nodes) {
+      const first = thread.comments.nodes[0];
+      // PENDING is the user's own unsubmitted draft, visible only to them.
+      if (thread.isResolved || !first || first.state === "PENDING") continue;
+      open.push({
+        id: first.databaseId,
+        path: first.path,
+        // A comment whose line has since shifted out of the diff reports a null
+        // `line`; `originalLine` still points at where it was written.
+        line: first.line ?? first.originalLine,
+        body: first.body,
+        url: first.url,
+        threadId: thread.id,
+      });
+    }
+    after = pageInfo.hasNextPage ? pageInfo.endCursor : null;
+  } while (after);
+
+  return open;
 }
 
 /** Mark a review thread resolved. */
@@ -504,20 +549,10 @@ type GhReview = {
 
 type GhReviewComment = {
   id: number;
-  pull_request_review_id: number;
-  path: string;
-  line: number | null;
-  original_line: number | null;
-  body: string;
-  html_url: string;
   in_reply_to_id?: number | null;
 };
 
-/**
- * Reviews submitted against exactly `sha`. Excludes reviews with no substance
- * (an approval carrying no body and no comments still shows up here, but the
- * caller drops it once it sees zero comments).
- */
+/** Reviews submitted against exactly `sha`. */
 export function listReviewsForSha(pr: number, sha: string): PrReview[] {
   const reviews = ghApiJson<GhReview[]>(
     `repos/{owner}/{repo}/pulls/${pr}/reviews --paginate`,
@@ -530,57 +565,6 @@ export function listReviewsForSha(pr: number, sha: string): PrReview[] {
       state: r.state,
       commitId: r.commit_id,
       author: r.user?.login ?? "",
-    }));
-}
-
-/**
- * Top-level review comments belonging to any of `reviewIds`. Replies (comments
- * with `in_reply_to_id`) are dropped — a thread's reply is our own answer from
- * a previous round, not a finding to triage — as are comments on threads
- * already marked resolved, which are settled business.
- */
-export function listReviewComments(
-  pr: number,
-  reviewIds: number[],
-): PrReviewComment[] {
-  const comments = ghApiJson<GhReviewComment[]>(
-    `repos/{owner}/{repo}/pulls/${pr}/comments --paginate`,
-  );
-
-  // A thread lookup failure must not swallow findings, so fall back to treating
-  // every comment as an unresolved thread we simply cannot resolve later.
-  let threads: ReviewThread[] = [];
-  try {
-    threads = listReviewThreads(pr);
-  } catch (error) {
-    console.error(
-      `review: could not read review threads (${String(error)}) — comments will not be resolved automatically.`,
-    );
-  }
-
-  const byComment = new Map<number, ReviewThread>();
-  for (const thread of threads) {
-    for (const id of thread.commentIds) byComment.set(id, thread);
-  }
-
-  const wanted = new Set(reviewIds);
-  return comments
-    .filter((c) => byComment.get(c.id)?.resolved !== true)
-    // `in_reply_to_id` is absent on some payloads and explicitly null on others,
-    // so test for both rather than for `undefined`.
-    .filter(
-      (c) => wanted.has(c.pull_request_review_id) && c.in_reply_to_id == null,
-    )
-    .map((c) => ({
-      id: c.id,
-      reviewId: c.pull_request_review_id,
-      path: c.path,
-      // A comment whose line has since shifted out of the diff reports a null
-      // `line`; `original_line` still points at where it was written.
-      line: c.line ?? c.original_line,
-      body: c.body,
-      url: c.html_url,
-      threadId: byComment.get(c.id)?.threadId,
     }));
 }
 

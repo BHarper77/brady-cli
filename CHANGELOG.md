@@ -1,3 +1,17 @@
+# [1.21.0](https://github.com/BHarper77/brady-cli/compare/v1.20.0...v1.21.0) (2026-12-25)
+
+
+### Features
+
+* **ralph:** review until no comment is open, re-review CI fixes ([8862c24](https://github.com/BHarper77/brady-cli/commit/8862c24a7a9a85f713a5c80a47e1e18fd98910ec)), closes [#23](https://github.com/BHarper77/brady-cli/issues/23)
+
+# [1.20.0](https://github.com/BHarper77/brady-cli/compare/v1.19.0...v1.20.0) (2026-12-25)
+
+
+### Features
+
+* **ralph:** add --worktree to run loops in parallel ([b879aca](https://github.com/BHarper77/brady-cli/commit/b879acaa8e91530630dfaca5984f632b95126e05))
+
 # [1.19.0](https://github.com/BHarper77/brady-cli/compare/v1.18.0...v1.19.0) (2026-12-17)
 
 

@@ -88,8 +88,9 @@ Open one PR per sub-issue, each stacked on the last, instead of one PR for the w
 
 - Needs `gh extension install github/gh-stack`.
 - The repo's review workflow should skip drafts and trigger on `ready_for_review`; ralph warns if it doesn't.
-- Combines with `--worktree`. Remove a stopped run's worktree before starting that issue again. A completed run's worktree takes the local stack tracking with it: `gh stack checkout <pr>` brings it back.
-- A stopped stacked run can't be resumed. The summary lists each layer's PR and where it stopped.
+- Combines with `--worktree`. A completed run's worktree takes the local stack tracking with it: `gh stack checkout <pr>` brings it back.
+- If it stops early, re-run the same command to carry on. PRs already settled are skipped. Commit or discard any uncommitted changes first.
+- Merge soon after it finishes: once `main` moves, GitHub may want the whole stack rebased, which re-runs CI on every PR.
 
 ---
 

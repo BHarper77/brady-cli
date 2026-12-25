@@ -1,5 +1,5 @@
 import { spawnSync } from "child_process";
-import { readFileSync } from "fs";
+import { existsSync, readFileSync, realpathSync, rmSync } from "fs";
 import { NAMER_MODEL, REVIEW_SKILLS, SLICE_MODEL } from "../config";
 import * as github from "../github";
 import { watchAndFixCi } from "../ralph/ci";
@@ -25,10 +25,13 @@ import {
 } from "../ralph/linked-worktree";
 import { pushAndOpenPr } from "../ralph/pr";
 import { RunLogger, runLogPath } from "../ralph/log";
-import { ReviewOutcome, reviewLoop } from "../ralph/review";
+import { describeOutcome, reviewLoop } from "../ralph/review";
+import { loadStackState, saveStackState, stackStatePath } from "../ralph/stack-state";
 import {
   Layer,
+  StackState,
   buildStack,
+  describeWalk,
   formatLayers,
   layerBranch,
   layerPrBody,
@@ -74,7 +77,9 @@ export async function ralph(issueArg: string, opts: RalphOptions) {
   }
 
   const reviewEnabled = opts.ci && opts.review;
-  await ralphPreflight(issue, reviewEnabled, opts.worktree === true);
+  const stateFile = stackStatePath(process.cwd(), issue);
+  const resumed = stateFile ? unfinishedStack(stateFile, opts) : undefined;
+  await ralphPreflight(issue, reviewEnabled, opts.worktree === true, resumed !== undefined);
 
   if (opts.stacked) stackedPreflight(reviewEnabled ? opts.reviewWorkflow : undefined);
 
@@ -90,10 +95,12 @@ export async function ralph(issueArg: string, opts: RalphOptions) {
       opts.branch,
       reviewEnabled,
       opts.stacked === true,
+      resumed,
     ));
   } else {
-    branch = opts.branch ?? (await nameBranch(issue));
-    if (opts.stacked) requireFreshStem(branch);
+    branch = resumed?.stem ?? opts.branch ?? (await nameBranch(issue));
+    if (resumed) requireSameCheckout(resumed, checkoutRoot());
+    else if (opts.stacked) requireFreshStem(branch);
     else checkoutBranch(branch);
   }
 
@@ -121,8 +128,10 @@ export async function ralph(issueArg: string, opts: RalphOptions) {
   writeFooterOnAnyExit(ledger, logger);
 
   try {
-    if (opts.stacked) {
-      const outcome = await runStacked(issue, branch, maxIterations, ledger, {
+    if (opts.stacked && stateFile) {
+      if (resumed) note(ledger, `Resuming the unfinished stack: ${resumed.layers.length} layer(s) built.`);
+      const state = resumed ?? { issue, stem: branch, dir: checkoutRoot(), layers: [], built: false };
+      const { outcome, finished } = await runStacked(state, stateFile, maxIterations, ledger, {
         promptPrefix: worktree ? worktreeNote(worktree.dir) : "",
         ci: opts.ci,
         ciMaxIterations,
@@ -130,11 +139,11 @@ export async function ralph(issueArg: string, opts: RalphOptions) {
         reviewMaxRounds,
         reviewWorkflow: opts.reviewWorkflow,
       });
-      if (outcome === "complete") console.log("\n✓ ralph complete: every layer is done.");
-      else console.error(`\nStopping: ${outcome}. A stacked run cannot be resumed; finish from the stack below.`);
+      if (!finished) console.error(`\nStopping: ${outcome}.`);
       printSummary(ledger);
+      console.log(`\noutcome: ${outcome}`);
       logger.writeFooter(buildSummaryTable(ledger), outcome);
-      if (outcome !== "complete") process.exit(1);
+      if (!finished) process.exit(1);
       if (worktree) leaveWorktree(worktree, `${branch}-*`);
       return;
     }
@@ -158,6 +167,7 @@ export async function ralph(issueArg: string, opts: RalphOptions) {
           logger.writeFooter(buildSummaryTable(ledger), "pr failed");
           process.exit(1);
         }
+        let outcome = "complete";
         if (opts.ci) {
           const review = await postRalph(branch, pr, issue, ledger, {
             ciMaxIterations,
@@ -165,14 +175,16 @@ export async function ralph(issueArg: string, opts: RalphOptions) {
             reviewMaxRounds,
             reviewWorkflow: opts.reviewWorkflow,
           });
-          if (review === "aborted") {
+          outcome = describeOutcome(review);
+          if (review?.outcome === "aborted") {
             printSummary(ledger);
-            logger.writeFooter(buildSummaryTable(ledger), "review aborted");
+            logger.writeFooter(buildSummaryTable(ledger), outcome);
             process.exit(1);
           }
         }
         printSummary(ledger);
-        logger.writeFooter(buildSummaryTable(ledger), "complete");
+        console.log(`\noutcome: ${outcome}`);
+        logger.writeFooter(buildSummaryTable(ledger), outcome);
         if (worktree) leaveWorktree(worktree, branch);
         return;
       }
@@ -203,6 +215,8 @@ export async function ralph(issueArg: string, opts: RalphOptions) {
 function writeFooterOnAnyExit(ledger: Ledger, logger: RunLogger) {
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
     process.on(signal, () => {
+      // A closed terminal leaves seconds to live: too few to rebase safely.
+      if (signal === "SIGHUP") publishStackOnExit = undefined;
       killActiveIteration();
       console.error(`\nStopping: received ${signal}.`);
       printSummary(ledger);
@@ -250,8 +264,14 @@ function positiveInt(raw: string, flag: string): number {
  * nothing rather than surface once the work is already done.
  *
  * `worktree` skips the clean-tree check: the run never touches this checkout.
+ * `resuming` a stack allows no open sub-issues: they may all have been built.
  */
-async function ralphPreflight(issue: number, reviewEnabled: boolean, worktree: boolean) {
+async function ralphPreflight(
+  issue: number,
+  reviewEnabled: boolean,
+  worktree: boolean,
+  resuming: boolean,
+) {
   // 1. Inside a git repo.
   if (
     spawnSync("git", ["rev-parse", "--is-inside-work-tree"], { stdio: "pipe" })
@@ -301,7 +321,7 @@ async function ralphPreflight(issue: number, reviewEnabled: boolean, worktree: b
   }
 
   const open = subIssues.filter((s) => s.state === "open");
-  if (open.length === 0) {
+  if (open.length === 0 && !resuming) {
     console.error(
       `Nothing to do: issue #${issue} has no open sub-issues.`,
     );
@@ -369,19 +389,53 @@ function stackedPreflight(reviewWorkflow: string | undefined) {
   if (gap) console.warn(`Warning: ${path}: ${gap}.`);
 }
 
-/** Exit if an earlier run already used this stem: a stack cannot be resumed. */
+/** The stack an earlier run of this issue left unfinished. Exits when this run does not fit it. */
+function unfinishedStack(file: string, opts: RalphOptions): StackState | undefined {
+  try {
+    const state = loadStackState(file);
+    if (!state) return undefined;
+    const startOver = `To start over instead, delete ${file}.`;
+    if (!opts.stacked) {
+      throw new Error(`issue #${state.issue} has an unfinished stacked run. Pass --stacked to resume it. ${startOver}`);
+    }
+    if (opts.branch !== undefined && opts.branch !== state.stem) {
+      throw new Error(`the unfinished stack is named "${state.stem}", not "${opts.branch}". Drop --branch to resume it. ${startOver}`);
+    }
+    if (!existsSync(state.dir)) {
+      throw new Error(`the unfinished stack was built in ${state.dir}, which is gone. ${startOver}`);
+    }
+    return state;
+  } catch (err) {
+    console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
+}
+
+/** Exit unless a stack is resumed in the checkout it was built in: gh-stack tracks it there. */
+function requireSameCheckout(state: StackState, dir: string) {
+  if (existsSync(dir) && realpathSync.native(dir) === realpathSync.native(state.dir)) return;
+  console.error(
+    `Error: the unfinished stack was built in ${state.dir}. Resume it the way it was started: from that checkout, or with --worktree if it used one.`,
+  );
+  process.exit(1);
+}
+
+/** Root of the checkout the process is in. */
+function checkoutRoot(): string {
+  return realpathSync.native(git("rev-parse", "--show-toplevel"));
+}
+
+/** Exit if any layer branch already uses this stem, here or on the remote. */
 function requireFreshStem(stem: string) {
   assertBranchName(stem);
-  const first = layerBranch(stem, 1);
-  const local = spawnSync("git", ["rev-parse", "--verify", `refs/heads/${first}`], {
-    stdio: "pipe",
-  });
-  const remote = spawnSync("git", ["ls-remote", "--exit-code", "origin", `refs/heads/${first}`], {
-    stdio: "pipe",
-  });
-  if (local.status !== 0 && remote.status !== 0) return;
+  const pattern = `refs/heads/${stem}-[0-9][0-9]`;
+  const taken = [
+    git("for-each-ref", "--format=%(refname)", pattern),
+    git("ls-remote", "origin", pattern),
+  ].some((refs) => refs !== "");
+  if (!taken) return;
   console.error(
-    `Error: "${first}" already exists, and a stacked run cannot be resumed. Pass a different --branch, or delete the old stack.`,
+    `Error: branches named "${stem}-NN" already exist. Pass a different --branch, or delete the old stack.`,
   );
   process.exit(1);
 }
@@ -399,23 +453,25 @@ async function enterWorktree(
   requestedBranch: string | undefined,
   reviewEnabled: boolean,
   stacked: boolean,
+  resumed: StackState | undefined,
 ): Promise<{ branch: string; worktree: Worktree }> {
   const startedFrom = process.cwd();
   try {
     const dir = worktreePath(startedFrom, issue);
+    if (resumed) requireSameCheckout(resumed, dir);
     const existing = existingWorktreeBranch(startedFrom, dir);
-    if (existing && stacked) {
+    if (existing && stacked && !resumed) {
       throw new Error(
-        `an earlier run left a worktree at ${dir}, and a stacked run cannot be resumed. Remove it with \`git worktree remove\` once you are done with it.`,
+        `an earlier run that was not stacked left a worktree at ${dir}. Remove it with \`git worktree remove\` once you are done with it.`,
       );
     }
-    if (existing && requestedBranch && existing !== requestedBranch) {
+    if (existing && !resumed && requestedBranch && existing !== requestedBranch) {
       throw new Error(
         `the worktree at ${dir} is on "${existing}", not "${requestedBranch}". Drop --branch to resume it, or remove it with \`git worktree remove\`.`,
       );
     }
 
-    const branch = existing ?? requestedBranch ?? (await nameBranch(issue));
+    const branch = resumed?.stem ?? existing ?? requestedBranch ?? (await nameBranch(issue));
     if (!existing) {
       if (stacked) requireFreshStem(branch);
       else assertBranchName(branch);
@@ -487,9 +543,9 @@ function checkoutBranch(branch: string) {
 
 /**
  * Everything that happens once the slices are done and the PR is open: work the
- * automated review's comments, then get CI green. Review goes first because its
- * fixes change the code and so invalidate any earlier CI result; CI last makes
- * it the gate on what actually merges. Both phases spend against the same
+ * automated review's comments until none are open, then get CI green. Review
+ * goes first because its fixes change the code and so invalidate any earlier CI
+ * result; CI fixes that push are reviewed in turn. Both phases spend against the same
  * ledger, so `--budget` still bounds the run as a whole.
  */
 async function postRalph(
@@ -505,7 +561,7 @@ async function postRalph(
   },
   /** The stack layer this PR is, during a stack walk. */
   layer?: Layer,
-): Promise<ReviewOutcome | undefined> {
+): Promise<Awaited<ReturnType<typeof reviewLoop>> | undefined> {
   console.log(`\n──────── post-ralph: PR #${pr.number} ────────`);
   console.log(pr.url);
 
@@ -532,12 +588,13 @@ async function postRalph(
     workflow: opts.reviewWorkflow,
     maxRounds: opts.reviewMaxRounds,
     ledger,
-    // The review loop settles CI itself, once, after its last round.
+    // The review loop settles CI itself, and reviews whatever CI fixes push.
     settleCi,
     layer: layer && {
       subIssue: layer.subIssue,
-      onCrossLayer: ({ path, line, url }, reason) =>
-        layer.crossLayerComments.push({ path, line, url, reason }),
+      isCrossLayer: (id) => layer.crossLayerComments.some((c) => c.id === id),
+      onCrossLayer: ({ id, path, line, url }, reason) =>
+        layer.crossLayerComments.push({ id, path, line, url, reason }),
     },
   });
 }
@@ -551,13 +608,17 @@ function git(...args: string[]): string {
   return result.stdout.trim();
 }
 
+/** Sent on the way out of a walk that stopped early. Cleared once there is nothing to send. */
+let publishStackOnExit: (() => void) | undefined;
+
 /**
  * The `--stacked` run: build one draft PR per sub-issue, then run post-ralph on
- * each, bottom-up. Returns the run's outcome; anything unexpected throws.
+ * each, bottom-up. Carries on from `state` when an earlier run left one.
+ * Returns the run's outcome and whether it finished; anything unexpected throws.
  */
 async function runStacked(
-  issue: number,
-  stem: string,
+  state: StackState,
+  stateFile: string,
   maxIterations: number,
   ledger: Ledger,
   opts: {
@@ -568,67 +629,157 @@ async function runStacked(
     reviewMaxRounds: number;
     reviewWorkflow: string;
   },
-): Promise<string> {
-  const layers: Layer[] = [];
+): Promise<{ outcome: string; finished: boolean }> {
+  const { issue, layers } = state;
+  let finished = false;
   // Hooked into the summary so every way out of the run reports the stack.
-  ledger.summaryExtra = () => (layers.length > 0 ? formatLayers(layers) : "");
+  ledger.summaryExtra = () =>
+    [
+      layers.length > 0 ? formatLayers(layers) : "",
+      finished ? "" : "Re-run the same command to carry on from here.",
+    ]
+      .filter(Boolean)
+      .join("\n");
+  const finish = (outcome: string) => {
+    finished = true;
+    rmSync(stateFile, { force: true });
+    return { outcome, finished };
+  };
 
-  const base = github.getDefaultBranch();
-  const prompt = (opts.promptPrefix + RALPH_PROMPT + RALPH_STACKED_PROMPT).replaceAll(
-    "{{PARENT_ISSUE}}",
-    String(issue),
-  );
+  const save = () => saveStackState(stateFile, state);
+  const checkout = (branch: string) => {
+    git("checkout", branch);
+  };
 
-  const built = await buildStack(layers, stem, maxIterations, {
-    openSubIssues: () =>
-      github
-        .listSubIssues(issue)
-        .filter((s) => s.state === "open")
-        .map((s) => s.number),
-    addLayer: (branch, layer) => {
-      note(ledger, `\n──────── layer ${layer}/${maxIterations}: ${branch} ────────`);
-      if (layer > 1) return github.stackAddLayer(branch);
-      // Branch from HEAD, as a single-PR run does; gh-stack alone would branch
-      // from the local default branch.
-      // A worktree run is already on it.
-      if (git("branch", "--show-current") !== branch) git("checkout", "-b", branch);
-      github.stackInit(base, branch);
-    },
-    head: () => git("rev-parse", "HEAD"),
-    runSlice: async (layer) => {
-      await runTracked(`layer ${layer}`, prompt, ledger);
-    },
-    firstSubject: (since) =>
-      git("log", "--reverse", "--format=%s", `${since}..HEAD`).split(/\r?\n/)[0] ?? "",
-    submit: () => {
-      github.stackSubmitDrafts();
-    },
-    findPr: github.getPrForBranch,
-    afterLayer: () => enforceBudget(ledger),
-  });
-  if (built !== "complete") return built;
+  if (!state.built) {
+    const base = github.getDefaultBranch();
+    const prompt = (opts.promptPrefix + RALPH_PROMPT + RALPH_STACKED_PROMPT).replaceAll(
+      "{{PARENT_ISSUE}}",
+      String(issue),
+    );
+    save();
 
-  for (const layer of layers) {
-    if (!layer.pr) continue;
-    try {
-      github.describePr(layer.pr.number, layer.title, layerPrBody(layer, layers.length, issue));
-    } catch (error) {
-      note(ledger, `stack: ${error instanceof Error ? error.message : String(error)}`);
+    const built = await buildStack(state, maxIterations, {
+      save,
+      checkout,
+      openSubIssues: () =>
+        github
+          .listSubIssues(issue)
+          .filter((s) => s.state === "open")
+          .map((s) => s.number),
+      enterLayer: (branch, layer, resumed) => {
+        note(ledger, `\n──────── layer ${layer}: ${branch}${resumed ? " (resumed)" : ""} ────────`);
+        // A worktree run starts on its first layer.
+        const exists =
+          git("branch", "--show-current") === branch || (resumed && branchExists(branch));
+        if (exists) checkout(branch);
+        if (layer > 1) {
+          if (!exists) github.stackAddLayer(branch);
+          return;
+        }
+        // Branch from HEAD, as a single-PR run does; gh-stack alone would branch
+        // from the local default branch.
+        if (!exists) git("checkout", "-b", branch);
+        if (!resumed || !github.inStack()) github.stackInit(base, branch);
+      },
+      head: () => git("rev-parse", "HEAD"),
+      runSlice: async (layer) => {
+        await runTracked(`layer ${layer}`, prompt, ledger);
+      },
+      firstSubject: (since) =>
+        git("log", "--reverse", "--format=%s", `${since}..HEAD`).split(/\r?\n/)[0] ?? "",
+      submit: github.stackSubmitDrafts,
+      findPr: github.getPrForBranch,
+      afterLayer: () => enforceBudget(ledger),
+    });
+    if (built !== "complete") return { outcome: built, finished };
+
+    for (const layer of layers) {
+      if (!layer.pr) continue;
+      try {
+        github.describePr(layer.pr.number, layer.title, layerPrBody(layer, layers.length, issue));
+      } catch (error) {
+        note(ledger, `stack: ${error instanceof Error ? error.message : String(error)}`);
+      }
     }
+    state.built = true;
+    save();
   }
 
-  if (!opts.ci) return "complete";
+  if (!opts.ci) return finish("complete");
 
-  return walkStack(layers, {
-    checkout: (branch) => {
-      git("checkout", branch);
-    },
+  publishStackOnExit = () => publishStack(state);
+  process.on("exit", () => publishStackOnExit?.());
+
+  const outcome = await walkStack(state, {
+    save,
+    checkout,
+    push: pushLayer,
     markReady: github.markPrReady,
     settle: async (layer, pr) => {
       note(ledger, `\n──────── stack walk: layer ${layer.number}/${layers.length} (${layer.branch}) ────────`);
-      const outcome = await postRalph(layer.branch, pr, issue, ledger, opts, layer);
-      return outcome === "aborted" ? "aborted" : "settled";
+      const review = await postRalph(layer.branch, pr, issue, ledger, opts, layer);
+      if (review) {
+        layer.openComments = review.outcome === "open" ? review.open.length : 0;
+        layer.reviewed = review.outcome !== "no-review";
+      }
+      return review?.outcome === "aborted" ? "aborted" : "settled";
     },
-    restack: github.stackRestack,
+    rebaseAbove: github.stackRebaseUpstack,
   });
+  if (outcome === "review aborted") return { outcome, finished };
+
+  // Complete: every layer was pushed on arrival. Conflict: nothing above can be.
+  publishStackOnExit = undefined;
+  if (outcome === "complete") return finish(describeWalk(layers));
+  note(
+    ledger,
+    "\nstack: rebasing the layers above onto this one's fixes hit a conflict, and was rolled back. Run `gh stack rebase --upstack --no-trunk`, resolve it, then re-run ralph.",
+  );
+  return { outcome, finished };
+}
+
+/** Whether a local branch exists. */
+function branchExists(branch: string): boolean {
+  return (
+    spawnSync("git", ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`], {
+      stdio: "pipe",
+    }).status === 0
+  );
+}
+
+/** Push a layer the walk has rebased, refusing to overwrite commits ralph has not seen. */
+function pushLayer(branch: string) {
+  const result = spawnSync(
+    "git",
+    ["push", "--force-with-lease", "--force-if-includes", "origin", branch],
+    { stdio: "inherit" },
+  );
+  if (result.status !== 0) {
+    throw new Error(
+      `could not push ${branch}. If it changed on GitHub since ralph last pushed it, run \`gh stack sync\`, then re-run ralph.`,
+    );
+  }
+}
+
+/**
+ * Bring GitHub up to date with a walk that stopped early, so its stack is one
+ * linear history there too. Best effort, since the process is on its way out:
+ * resuming does the same work anyway.
+ */
+function publishStack(state: StackState) {
+  const manual = "Run `gh stack rebase --upstack --no-trunk` and `gh stack push` to bring its PRs up to date.";
+  try {
+    if (git("status", "--porcelain") !== "") {
+      console.error(`\nstack: not pushed, the working tree has uncommitted changes. ${manual}`);
+      return;
+    }
+    const current = git("branch", "--show-current");
+    if (!state.layers.some((l) => l.branch === current)) return;
+    console.log("\nstack: pushing the layers above before stopping.");
+    if (github.stackRebaseUpstack()) github.stackPush();
+    else console.error(`stack: not pushed, rebasing hit a conflict. ${manual}`);
+  } catch (error) {
+    console.error(`\nstack: not pushed: ${error instanceof Error ? error.message : String(error)} ${manual}`);
+  }
 }
