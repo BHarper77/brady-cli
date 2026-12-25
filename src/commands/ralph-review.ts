@@ -1,8 +1,10 @@
 import { spawnSync } from "child_process";
+import { REVIEW_SKILLS } from "../config";
 import * as github from "../github";
 import { watchAndFixCi } from "../ralph/ci";
 import { Ledger, printSummary } from "../ralph/iteration";
 import { reviewLoop } from "../ralph/review";
+import { requireSkills } from "../skills";
 
 type RalphReviewOptions = {
   ciMaxIterations: string;
@@ -11,7 +13,6 @@ type RalphReviewOptions = {
   dryRun: boolean;
   branch?: string;
   budget?: string;
-  stacked?: boolean;
 };
 
 /**
@@ -25,14 +26,6 @@ export async function ralphReview(issueArg: string, opts: RalphReviewOptions) {
   if (!Number.isInteger(issue) || issue <= 0) {
     console.error(
       `Error: <issue> must be a positive integer, got "${issueArg}". Pass the parent issue whose brief the comments should be judged against.`,
-    );
-    process.exit(1);
-  }
-
-  if (opts.stacked) {
-    console.error(
-      "Error: --stacked is not supported by ralph-review — it stays single-PR. " +
-        "The layer → sub-issue mapping is derived by watching sub-issues close during a ralph run, and a standalone review has no loop to watch.",
     );
     process.exit(1);
   }
@@ -79,7 +72,7 @@ export async function ralphReview(issueArg: string, opts: RalphReviewOptions) {
 
   const ledger: Ledger = { totalCost: 0, budget, stats: [] };
 
-  await reviewLoop({
+  const outcome = await reviewLoop({
     branch,
     pr,
     parentIssue: issue,
@@ -87,10 +80,13 @@ export async function ralphReview(issueArg: string, opts: RalphReviewOptions) {
     maxRounds,
     ledger,
     dryRun: opts.dryRun,
-    settleCi: () => watchAndFixCi(branch, pr.number, ciMaxIterations, ledger),
+    settleCi: async () => {
+      await watchAndFixCi(branch, pr.number, ciMaxIterations, ledger, opts.workflow);
+    },
   });
 
   printSummary(ledger);
+  if (outcome === "aborted") process.exit(1);
 }
 
 /** Parse a count option, exiting with a labelled error when it is not a positive integer. */
@@ -125,6 +121,11 @@ async function preflight(dryRun: boolean) {
     );
     process.exit(1);
   }
+
+  // Both phases delegate to skills, so check for them here rather than letting
+  // the run reach the fix phase and fail there. A dry run triages, so it needs
+  // them too.
+  requireSkills([...REVIEW_SKILLS], "the review phase");
 
   if (dryRun) return;
 

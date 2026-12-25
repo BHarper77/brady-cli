@@ -64,6 +64,16 @@ You'll still be prompted for the destination directory (`.claude/skills/` or `.a
 
 ---
 
+### `brady ralph <issue> --stacked`
+
+Open one PR per sub-issue, each stacked on the last, instead of one PR for the whole parent issue. The PRs are built as drafts, then reviewed and brought to green bottom-up. You merge them.
+
+- Needs `gh extension install github/gh-stack`.
+- The repo's review workflow should skip drafts and trigger on `ready_for_review`; ralph warns if it doesn't.
+- A stopped stacked run can't be resumed. The summary lists each layer's PR and where it stopped.
+
+---
+
 ## Local Dev Workflow
 
 ```sh

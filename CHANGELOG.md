@@ -1,3 +1,75 @@
+# [1.19.0](https://github.com/BHarper77/brady-cli/compare/v1.18.0...v1.19.0) (2026-12-17)
+
+
+### Features
+
+* **ralph:** port from prototype reference when slice names one ([9722864](https://github.com/BHarper77/brady-cli/commit/97228645e7d6b97d267c20a8dc92cbe26f749bf3))
+
+# [1.18.0](https://github.com/BHarper77/brady-cli/compare/v1.17.0...v1.18.0) (2026-12-15)
+
+
+### Bug Fixes
+
+* **ralph:** tell agents not to spawn subagents ([66f7018](https://github.com/BHarper77/brady-cli/commit/66f70180814cab3e900f3313fbb65cc63b976b99))
+* **ralph:** verify completion signal against open sub-issues ([be7e05c](https://github.com/BHarper77/brady-cli/commit/be7e05c2204544291fdb6e46d3bc25e62e639072))
+
+
+### Features
+
+* **ralph:** run review before CI in post-ralph ([3d40e1b](https://github.com/BHarper77/brady-cli/commit/3d40e1bce48be2f42967e50e1022a86a26ec1c4b))
+
+# [1.17.0](https://github.com/BHarper77/brady-cli/compare/v1.16.0...v1.17.0) (2026-11-10)
+
+
+### Bug Fixes
+
+* **ralph:** leave review workflow out of CI watch ([649ccfd](https://github.com/BHarper77/brady-cli/commit/649ccfd4e590c34fba29bf46d880afc367615b9b))
+* **ralph:** stop session on usage limit, wait out every reset ([dfcb041](https://github.com/BHarper77/brady-cli/commit/dfcb0414a9c026c94fbb1fc2fbe9a2839d8a79c8))
+
+
+### Features
+
+* **ralph:** loop pushes and opens PR, footer on any exit ([d13aaad](https://github.com/BHarper77/brady-cli/commit/d13aaad5b2b6bbf2edf840bd67f4e35d96d5c245))
+* **ralph:** resume the cut-off session after a usage limit ([d1a0ebe](https://github.com/BHarper77/brady-cli/commit/d1a0ebe3a466f2710f22bc4771fa99b8301e555a))
+
+# [1.16.0](https://github.com/BHarper77/brady-cli/compare/v1.15.1...v1.16.0) (2026-11-10)
+
+
+### Features
+
+* **review:** add 3-axis review skill posting PR line comments ([7baab01](https://github.com/BHarper77/brady-cli/commit/7baab01c82d058a3f6930a7a9239061ef4badc99))
+
+## [1.15.1](https://github.com/BHarper77/brady-cli/compare/v1.15.0...v1.15.1) (2026-11-09)
+
+
+### Bug Fixes
+
+* **ralph:** embed review skill bodies, abort on bad triage, gate thread resolves ([3819cba](https://github.com/BHarper77/brady-cli/commit/3819cbac1a09e27308e16cdc86daba0552bcd3b4))
+* **ralph:** wait out usage limits and flag interrupted work ([6b940fc](https://github.com/BHarper77/brady-cli/commit/6b940fc91187bbeb67419653f54aaae3ce778f91))
+
+# [1.15.0](https://github.com/BHarper77/brady-cli/compare/v1.14.0...v1.15.0) (2026-11-08)
+
+
+### Features
+
+* **ralph:** log CI and review phase narration to the run log ([8b2866e](https://github.com/BHarper77/brady-cli/commit/8b2866e44a739de3646e6f377ed336dd78cedf4a))
+* **ralph:** write outcome footer on every exit path ([ac1f6a0](https://github.com/BHarper77/brady-cli/commit/ac1f6a09e079bd3cc5ab7550c3ed8cf0a6fac6a5))
+* **ralph:** write run log for completed runs ([53b9099](https://github.com/BHarper77/brady-cli/commit/53b9099378a62e5bf686e7cf8cb25225602a5a10))
+
+# [1.14.0](https://github.com/BHarper77/brady-cli/compare/v1.13.0...v1.14.0) (2026-10-10)
+
+
+### Features
+
+* **ralph:** group duplicate review comments into one fix session ([ce785e8](https://github.com/BHarper77/brady-cli/commit/ce785e8ed775e009d36efdc4866a10752fd4499e)), closes [#24](https://github.com/BHarper77/brady-cli/issues/24)
+
+# [1.13.0](https://github.com/BHarper77/brady-cli/compare/v1.12.0...v1.13.0) (2026-09-11)
+
+
+### Features
+
+* **ralph:** invoke the review skills instead of hardcoded prompts ([9b47bc0](https://github.com/BHarper77/brady-cli/commit/9b47bc00d58027d64f50a90eacb251e44e6dfee8))
+
 # [1.12.0](https://github.com/BHarper77/brady-cli/compare/v1.11.0...v1.12.0) (2026-08-08)
 
 

@@ -1,18 +1,34 @@
 import { spawnSync } from "child_process";
-import { NAMER_MODEL } from "../config";
+import { readFileSync } from "fs";
+import { NAMER_MODEL, REVIEW_SKILLS, SLICE_MODEL } from "../config";
 import * as github from "../github";
 import { watchAndFixCi } from "../ralph/ci";
-import { Ledger, enforceBudget, printSummary, runTracked } from "../ralph/iteration";
-import { reviewLoop } from "../ralph/review";
+import {
+  buildSummaryTable,
+  Ledger,
+  enforceBudget,
+  killActiveIteration,
+  note,
+  printSummary,
+  runTracked,
+} from "../ralph/iteration";
+import { confirmCompletion } from "../ralph/completion";
+import { pushAndOpenPr } from "../ralph/pr";
+import { RunLogger, runLogPath } from "../ralph/log";
+import { ReviewOutcome, reviewLoop } from "../ralph/review";
 import {
   Layer,
-  ensureStackExtension,
+  buildStack,
+  formatLayers,
   layerBranch,
-  printLayerSummary,
-  warnIfNoDraftGuard,
+  layerPrBody,
+  reviewWorkflowGap,
+  walkStack,
 } from "../ralph/stack";
 import RALPH_PROMPT from "../ralph-prompt.md";
 import RALPH_STACKED_PROMPT from "../ralph-stacked-prompt.md";
+import { requireSkills } from "../skills";
+import packageJson from "../../package.json";
 
 type RalphOptions = {
   maxIterations: string;
@@ -46,31 +62,19 @@ export async function ralph(issueArg: string, opts: RalphOptions) {
     }
   }
 
+  await ralphPreflight(issue, opts.ci && opts.review);
+
   if (opts.stacked) {
-    ensureStackExtension();
+    stackedPreflight(opts.ci && opts.review ? opts.reviewWorkflow : undefined);
   }
 
-  await ralphPreflight(issue);
-
+  // Stacked, this is the stem the layer branches are numbered off.
   const branch = opts.branch ?? (await nameBranch(issue));
-
-  if (opts.stacked) {
-    warnIfNoDraftGuard(opts.reviewWorkflow);
-    const ledger: Ledger = { totalCost: 0, budget, stats: [] };
-    await runStackedBuild(issue, branch, maxIterations, ledger, {
-      ci: opts.ci,
-      ciMaxIterations,
-      review: opts.review,
-      reviewMaxRounds,
-      reviewWorkflow: opts.reviewWorkflow,
-    });
-    return;
-  }
-
-  checkoutBranch(branch);
+  if (opts.stacked) requireFreshStem(branch);
+  else checkoutBranch(branch);
 
   console.log(
-    `\nralph: parent issue #${issue} on branch "${branch}" (max ${maxIterations} iterations${
+    `\nralph: parent issue #${issue} on ${opts.stacked ? "a stack named" : "branch"} "${branch}" (max ${maxIterations} iterations${
       budget !== undefined ? `, budget $${budget}` : ""
     })`,
   );
@@ -79,38 +83,124 @@ export async function ralph(issueArg: string, opts: RalphOptions) {
       "If ANTHROPIC_API_KEY is set it wins and bills per-token — use --budget to cap that path.\n",
   );
 
-  const ledger: Ledger = { totalCost: 0, budget, stats: [] };
+  const logPath = runLogPath(process.cwd(), issue);
+  const logger = new RunLogger(logPath);
+  logger.writeHeader({
+    repoPath: process.cwd(),
+    branch,
+    parentIssue: issue,
+    cliVersion: packageJson.version,
+    model: SLICE_MODEL,
+    flags: formatFlags(opts),
+  });
 
-  for (let i = 1; i <= maxIterations; i++) {
-    console.log(`\n──────── iteration ${i}/${maxIterations} ────────`);
+  const ledger: Ledger = { totalCost: 0, budget, stats: [], logger };
+  writeFooterOnAnyExit(ledger, logger);
 
-    const prompt = RALPH_PROMPT.replaceAll("{{PARENT_ISSUE}}", String(issue));
-    const { completed } = await runTracked(`iteration ${i}`, prompt, ledger);
-
-    if (completed) {
-      console.log(
-        `\n✓ ralph complete — no open sub-issues remain (total $${ledger.totalCost.toFixed(4)}).`,
-      );
-      if (opts.ci) {
-        await postRalph(branch, issue, ledger, {
-          ciMaxIterations,
-          review: opts.review,
-          reviewMaxRounds,
-          reviewWorkflow: opts.reviewWorkflow,
-        });
-      }
+  try {
+    if (opts.stacked) {
+      const outcome = await runStacked(issue, branch, maxIterations, ledger, {
+        ci: opts.ci,
+        ciMaxIterations,
+        review: opts.review,
+        reviewMaxRounds,
+        reviewWorkflow: opts.reviewWorkflow,
+      });
+      if (outcome === "complete") console.log("\n✓ ralph complete: every layer is done.");
+      else console.error(`\nStopping: ${outcome}. A stacked run cannot be resumed; finish from the stack below.`);
       printSummary(ledger);
+      logger.writeFooter(buildSummaryTable(ledger), outcome);
+      if (outcome !== "complete") process.exit(1);
       return;
     }
 
-    enforceBudget(ledger);
-  }
+    for (let i = 1; i <= maxIterations; i++) {
+      console.log(`\n──────── iteration ${i}/${maxIterations} ────────`);
 
-  console.error(
-    `\nStopping: hit max iterations (${maxIterations}) without completion signal.`,
-  );
-  printSummary(ledger);
-  process.exit(1);
+      const prompt = RALPH_PROMPT.replaceAll("{{PARENT_ISSUE}}", String(issue));
+      const { completed } = await runTracked(`iteration ${i}`, prompt, ledger);
+
+      if (completed && confirmCompletion(issue, ledger)) {
+        console.log(
+          `\n✓ ralph complete — no open sub-issues remain (total $${ledger.totalCost.toFixed(4)}).`,
+        );
+        const pr = await pushAndOpenPr(branch, issue, ledger);
+        if (!pr) {
+          console.error("\nStopping: could not push the branch or open its PR.");
+          printSummary(ledger);
+          logger.writeFooter(buildSummaryTable(ledger), "pr failed");
+          process.exit(1);
+        }
+        if (opts.ci) {
+          const review = await postRalph(branch, pr, issue, ledger, {
+            ciMaxIterations,
+            review: opts.review,
+            reviewMaxRounds,
+            reviewWorkflow: opts.reviewWorkflow,
+          });
+          if (review === "aborted") {
+            printSummary(ledger);
+            logger.writeFooter(buildSummaryTable(ledger), "review aborted");
+            process.exit(1);
+          }
+        }
+        printSummary(ledger);
+        logger.writeFooter(buildSummaryTable(ledger), "complete");
+        return;
+      }
+
+      enforceBudget(ledger);
+    }
+
+    console.error(
+      `\nStopping: hit max iterations (${maxIterations}) without completion signal.`,
+    );
+    printSummary(ledger);
+    logger.writeFooter(buildSummaryTable(ledger), "max iterations");
+    process.exit(1);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(`\nUnexpected error: ${message}`);
+    printSummary(ledger);
+    logger.writeFooter(buildSummaryTable(ledger), "error");
+    process.exit(1);
+  }
+}
+
+/**
+ * Make sure the run log always gets an outcome. Ctrl+C or a closed terminal
+ * stops the running session and writes "interrupted"; any other exit that
+ * skipped its footer writes one naming the exit code.
+ */
+function writeFooterOnAnyExit(ledger: Ledger, logger: RunLogger) {
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+    process.on(signal, () => {
+      killActiveIteration();
+      console.error(`\nStopping: received ${signal}.`);
+      printSummary(ledger);
+      logger.writeFooter(buildSummaryTable(ledger), `interrupted (${signal})`);
+      process.exit(130);
+    });
+  }
+  process.on("exit", (code) => {
+    logger.writeFooter(buildSummaryTable(ledger), `exited (code ${code})`);
+  });
+}
+
+/** Render the run's options as a flags line for the log header. */
+function formatFlags(opts: RalphOptions): string {
+  return [
+    `--max-iterations ${opts.maxIterations}`,
+    `--ci-max-iterations ${opts.ciMaxIterations}`,
+    opts.ci ? "--ci" : "--no-ci",
+    opts.review ? "--review" : "--no-review",
+    `--review-max-rounds ${opts.reviewMaxRounds}`,
+    `--review-workflow ${opts.reviewWorkflow}`,
+    opts.budget !== undefined ? `--budget ${opts.budget}` : undefined,
+    opts.stacked ? "--stacked" : undefined,
+  ]
+    .filter((f): f is string => f !== undefined)
+    .join(" ");
 }
 
 /** Parse a count option, exiting with a labelled error when it is not a positive integer. */
@@ -123,8 +213,14 @@ function positiveInt(raw: string, flag: string): number {
   return n;
 }
 
-/** Deterministic preflight. Fails fast via console.error + exit(1). */
-async function ralphPreflight(issue: number) {
+/**
+ * Deterministic preflight. Fails fast via console.error + exit(1).
+ *
+ * `reviewEnabled` brings the review phase's skills forward into this check: that
+ * phase is hours away behind the slices and CI, and a missing skill should cost
+ * nothing rather than surface once the work is already done.
+ */
+async function ralphPreflight(issue: number, reviewEnabled: boolean) {
   // 1. Inside a git repo.
   if (
     spawnSync("git", ["rev-parse", "--is-inside-work-tree"], { stdio: "pipe" })
@@ -147,6 +243,9 @@ async function ralphPreflight(issue: number) {
     );
     process.exit(1);
   }
+
+  // 3b. Skills the review phase will delegate to, checked now rather than then.
+  if (reviewEnabled) requireSkills([...REVIEW_SKILLS], "the post-ralph review phase");
 
   // 4. Clean working tree (hard abort — no bypass in v1).
   const porcelain = spawnSync("git", ["status", "--porcelain"], {
@@ -219,14 +318,53 @@ function fallbackBranch(title: string, issue: number): string {
   return slug ? `feat/${slug}` : `feat/issue-${issue}`;
 }
 
-/** Create the branch, or check it out if it already exists (handles re-runs). */
-function checkoutBranch(branch: string) {
-  if (!/^feat\/[a-z0-9-]+$/.test(branch)) {
+/** Exit unless `branch` is a feat/<kebab-case> name. */
+function requireBranchFormat(branch: string) {
+  if (/^feat\/[a-z0-9-]+$/.test(branch)) return;
+  console.error(`Error: branch "${branch}" must match feat/<kebab-case>.`);
+  process.exit(1);
+}
+
+/** What `--stacked` needs, checked before anything is spent. */
+function stackedPreflight(reviewWorkflow: string | undefined) {
+  if (!github.hasGhStackExtension()) {
     console.error(
-      `Error: branch "${branch}" must match feat/<kebab-case>.`,
+      "Error: --stacked needs the gh-stack extension. Run `gh extension install github/gh-stack`.",
     );
     process.exit(1);
   }
+
+  if (reviewWorkflow === undefined) return;
+  const path = `.github/workflows/${reviewWorkflow}`;
+  let gap: string | undefined;
+  try {
+    gap = reviewWorkflowGap(readFileSync(path, "utf-8"));
+  } catch {
+    gap = "it could not be read, so its handling of draft PRs is unknown";
+  }
+  if (gap) console.warn(`Warning: ${path}: ${gap}.`);
+}
+
+/** Exit if an earlier run already used this stem: a stack cannot be resumed. */
+function requireFreshStem(stem: string) {
+  requireBranchFormat(stem);
+  const first = layerBranch(stem, 1);
+  const local = spawnSync("git", ["rev-parse", "--verify", `refs/heads/${first}`], {
+    stdio: "pipe",
+  });
+  const remote = spawnSync("git", ["ls-remote", "--exit-code", "origin", `refs/heads/${first}`], {
+    stdio: "pipe",
+  });
+  if (local.status !== 0 && remote.status !== 0) return;
+  console.error(
+    `Error: "${first}" already exists, and a stacked run cannot be resumed. Pass a different --branch, or delete the old stack.`,
+  );
+  process.exit(1);
+}
+
+/** Create the branch, or check it out if it already exists (handles re-runs). */
+function checkoutBranch(branch: string) {
+  requireBranchFormat(branch);
 
   const exists =
     spawnSync("git", ["rev-parse", "--verify", branch], { stdio: "pipe" })
@@ -241,12 +379,15 @@ function checkoutBranch(branch: string) {
 }
 
 /**
- * Everything that happens once the slices are done and the PR is open: get CI
- * green, then work the automated review's comments. Both phases spend against
- * the same ledger, so `--budget` still bounds the run as a whole.
+ * Everything that happens once the slices are done and the PR is open: work the
+ * automated review's comments, then get CI green. Review goes first because its
+ * fixes change the code and so invalidate any earlier CI result; CI last makes
+ * it the gate on what actually merges. Both phases spend against the same
+ * ledger, so `--budget` still bounds the run as a whole.
  */
 async function postRalph(
   branch: string,
+  pr: { number: number; url: string },
   issue: number,
   ledger: Ledger,
   opts: {
@@ -255,45 +396,59 @@ async function postRalph(
     reviewMaxRounds: number;
     reviewWorkflow: string;
   },
-): Promise<void> {
-  const pr = github.getPrForBranch(branch);
-  if (!pr) {
-    console.error(
-      `\npost-ralph: no open PR found for branch "${branch}" — skipping CI watch.`,
-    );
-    return;
-  }
-
-  console.log(`\n──────── post-ralph: watching CI for PR #${pr.number} ────────`);
+  /** The stack layer this PR is, during a stack walk. */
+  layer?: Layer,
+): Promise<ReviewOutcome | undefined> {
+  console.log(`\n──────── post-ralph: PR #${pr.number} ────────`);
   console.log(pr.url);
 
-  const settleCi = () =>
-    watchAndFixCi(branch, pr.number, opts.ciMaxIterations, ledger);
+  const settleCi = async () => {
+    const ci = await watchAndFixCi(
+      branch,
+      pr.number,
+      opts.ciMaxIterations,
+      ledger,
+      opts.reviewWorkflow,
+    );
+    if (layer) layer.ciRan = ci === "green";
+  };
 
-  await settleCi();
+  if (!opts.review) {
+    await settleCi();
+    return undefined;
+  }
 
-  if (!opts.review) return;
-
-  await reviewLoop({
+  return reviewLoop({
     branch,
     pr,
     parentIssue: issue,
     workflow: opts.reviewWorkflow,
     maxRounds: opts.reviewMaxRounds,
     ledger,
-    // The review loop pushes its fixes, which restarts CI; it hands the waiting
-    // and any red-build repair back to the same loop that got us green.
+    // The review loop settles CI itself, once, after its last round.
     settleCi,
+    layer: layer && {
+      subIssue: layer.subIssue,
+      onCrossLayer: ({ path, line, url }, reason) =>
+        layer.crossLayerComments.push({ path, line, url, reason }),
+    },
   });
 }
 
+/** Run git, throwing on failure, and return its trimmed output. */
+function git(...args: string[]): string {
+  const result = spawnSync("git", args, { encoding: "utf-8", stdio: "pipe" });
+  if (result.status !== 0) {
+    throw new Error(`git ${args.join(" ")} failed: ${result.stderr?.trim() ?? ""}`);
+  }
+  return result.stdout.trim();
+}
+
 /**
- * Build a stack of draft PRs, one layer per iteration. The loop owns every
- * stack operation — creating the layer, submitting the stack — the agent only
- * ever commits (see ralph-stacked-prompt.md). The stack walk (CI + review per
- * layer) is not implemented yet; the build ends by printing every layer.
+ * The `--stacked` run: build one draft PR per sub-issue, then run post-ralph on
+ * each, bottom-up. Returns the run's outcome; anything unexpected throws.
  */
-async function runStackedBuild(
+async function runStacked(
   issue: number,
   stem: string,
   maxIterations: number,
@@ -305,140 +460,66 @@ async function runStackedBuild(
     reviewMaxRounds: number;
     reviewWorkflow: string;
   },
-): Promise<void> {
-  console.log(`\nralph --stacked: parent issue #${issue}, stem "${stem}" (max ${maxIterations} layers)`);
-
-  github.stackInit();
-
+): Promise<string> {
   const layers: Layer[] = [];
+  // Hooked into the summary so every way out of the run reports the stack.
+  ledger.summaryExtra = () => (layers.length > 0 ? formatLayers(layers) : "");
 
-  for (let i = 1; i <= maxIterations; i++) {
-    const openBefore = github.listSubIssues(issue).filter((s) => s.state === "open");
-    if (openBefore.length === 0) {
-      console.log(`\n✓ stack build complete — no open sub-issues remain.`);
-      break;
-    }
+  const base = github.getDefaultBranch();
+  const prompt = (RALPH_PROMPT + RALPH_STACKED_PROMPT).replaceAll(
+    "{{PARENT_ISSUE}}",
+    String(issue),
+  );
 
-    const branch = layerBranch(stem, i);
-    console.log(`\n──────── layer ${i}/${maxIterations}: ${branch} ────────`);
-    github.stackAddLayer(branch);
-
-    const headBefore = currentHeadSha();
-    const prompt = RALPH_STACKED_PROMPT.replaceAll("{{PARENT_ISSUE}}", String(issue));
-    await runTracked(`layer ${i}`, prompt, ledger);
-    const headAfter = currentHeadSha();
-
-    if (headBefore === headAfter) {
-      console.error(`\nStopping: layer ${i} (${branch}) produced no commit.`);
+  const built = await buildStack(layers, stem, maxIterations, {
+    openSubIssues: () =>
+      github
+        .listSubIssues(issue)
+        .filter((s) => s.state === "open")
+        .map((s) => s.number),
+    addLayer: (branch, layer) => {
+      note(ledger, `\n──────── layer ${layer}/${maxIterations}: ${branch} ────────`);
+      if (layer > 1) return github.stackAddLayer(branch);
+      // Branch from HEAD, as a single-PR run does; gh-stack alone would branch
+      // from the local default branch.
+      git("checkout", "-b", branch);
+      github.stackInit(base, branch);
+    },
+    head: () => git("rev-parse", "HEAD"),
+    runSlice: async (layer) => {
+      await runTracked(`layer ${layer}`, prompt, ledger);
+    },
+    firstSubject: (since) =>
+      git("log", "--reverse", "--format=%s", `${since}..HEAD`).split(/\r?\n/)[0] ?? "",
+    submit: () => {
       github.stackSubmitDrafts();
-      printLayerSummary(layers);
-      printSummary(ledger);
-      process.exit(1);
-    }
+    },
+    findPr: github.getPrForBranch,
+    afterLayer: () => enforceBudget(ledger),
+  });
+  if (built !== "complete") return built;
 
-    const openAfter = new Set(
-      github.listSubIssues(issue).filter((s) => s.state === "open").map((s) => s.number),
-    );
-    const closed = openBefore.map((s) => s.number).find((n) => !openAfter.has(n));
-
-    layers.push({ number: i, branch, subIssue: closed });
-    enforceBudget(ledger);
-  }
-
-  github.stackSubmitDrafts();
-
-  if (opts.ci) {
-    await walkStack(layers, issue, ledger, opts);
-  }
-
-  printLayerSummary(layers);
-  printSummary(ledger);
-}
-
-/**
- * Bottom-up stack walk: mark each layer ready only when we arrive at it, settle
- * its own CI, run its own review round, then submit the stack so the fixes
- * propagate to the (still-draft) layers above before moving up. A layer that
- * exhausts its CI budget is a hard stop — everything below it is already
- * reviewed and green, so aborting here is cheap, but there is no resume.
- */
-async function walkStack(
-  layers: Layer[],
-  issue: number,
-  ledger: Ledger,
-  opts: {
-    ciMaxIterations: number;
-    review: boolean;
-    reviewMaxRounds: number;
-    reviewWorkflow: string;
-  },
-): Promise<void> {
   for (const layer of layers) {
-    console.log(`\n──────── stack walk: layer ${layer.number}/${layers.length} (${layer.branch}) ────────`);
-
-    github.markPrReady(layer.branch);
-    const pr = github.getPrForBranch(layer.branch);
-    if (!pr) {
-      layer.status = "failed";
-      console.error(`\nStopping: no PR found for layer ${layer.number} (${layer.branch}).`);
-      printLayerSummary(layers);
-      printSummary(ledger);
-      process.exit(1);
+    if (!layer.pr) continue;
+    try {
+      github.describePr(layer.pr.number, layer.title, layerPrBody(layer, layers.length, issue));
+    } catch (error) {
+      note(ledger, `stack: ${error instanceof Error ? error.message : String(error)}`);
     }
-    layer.pr = pr;
-
-    const onExhausted = (): never => {
-      layer.status = "failed";
-      printLayerSummary(layers);
-      printSummary(ledger);
-      process.exit(1);
-    };
-
-    const settleCi = () => watchAndFixCi(layer.branch, pr.number, opts.ciMaxIterations, ledger, onExhausted);
-    await settleCi();
-
-    if (opts.review) {
-      await reviewLoop({
-        branch: layer.branch,
-        pr,
-        parentIssue: issue,
-        workflow: opts.reviewWorkflow,
-        maxRounds: opts.reviewMaxRounds,
-        ledger,
-        settleCi,
-        stacked: true,
-        layerSubIssue: layer.subIssue,
-        onCrossLayer: (comment, reason) => {
-          layer.crossLayerComments ??= [];
-          layer.crossLayerComments.push({
-            path: comment.path,
-            line: comment.line,
-            url: comment.url,
-            reason,
-          });
-        },
-      });
-    }
-
-    layer.status = "reviewed";
-    // Submit so this layer's fixes rebase the (still-draft) layers above before
-    // the walk marks the next one ready.
-    github.stackSubmitDrafts();
   }
 
-  const top = layers[layers.length - 1];
-  if (top?.pr) {
-    console.log(`\n──────── stack walk: final CI settle on top layer (${top.branch}) ────────`);
-    await watchAndFixCi(top.branch, top.pr.number, opts.ciMaxIterations, ledger, () => {
-      top.status = "failed";
-      printLayerSummary(layers);
-      printSummary(ledger);
-      process.exit(1);
-    });
-  }
-}
+  if (!opts.ci) return "complete";
 
-/** HEAD sha of the current branch, used to detect whether an iteration committed. */
-function currentHeadSha(): string {
-  return spawnSync("git", ["rev-parse", "HEAD"], { encoding: "utf-8" }).stdout.trim();
+  return walkStack(layers, {
+    checkout: (branch) => {
+      git("checkout", branch);
+    },
+    markReady: github.markPrReady,
+    settle: async (layer, pr) => {
+      note(ledger, `\n──────── stack walk: layer ${layer.number}/${layers.length} (${layer.branch}) ────────`);
+      const outcome = await postRalph(layer.branch, pr, issue, ledger, opts, layer);
+      return outcome === "aborted" ? "aborted" : "settled";
+    },
+    restack: github.stackRestack,
+  });
 }

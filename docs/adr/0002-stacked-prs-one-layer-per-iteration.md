@@ -1,6 +1,6 @@
 # Open one stacked PR per ralph iteration (`--stacked`)
 
-`brady ralph <issue> --stacked` opens one PR per loop iteration, each layered on the one below, instead of a single PR containing every slice. The **ralph loop** owns all stack mechanics; the agent does code and commit only. Post-ralph becomes a **stack walk** — a bottom-up traversal running the full CI-then-review sequence against each layer's own PR.
+`brady ralph <issue> --stacked` opens one PR per loop iteration, each layered on the one below, instead of a single PR containing every slice. The **ralph loop** owns all stack mechanics; the agent does code and commit only. Post-ralph becomes a **stack walk** — a bottom-up traversal running the full post-ralph sequence (review, then CI) against each layer's own PR.
 
 ## Status
 
@@ -19,12 +19,14 @@ The repos ralph runs against also post an **automated review** per PR (`claude-c
 - **Layer branches are positional** (`feat/foo-01`, `feat/foo-02`, …). `gh stack add` creates the branch *before* the agent runs, so a descriptive name is not knowable in time; PR titles carry the meaning.
 - **Layers are submitted as drafts during the build**, and the **stack walk** marks each ready as it arrives. Combined with an `if: github.event.pull_request.draft == false` guard on the review job, each layer is reviewed exactly once instead of once per push of the layers beneath it — turning O(N²) review runs into N.
 - **The walk runs bottom-up, after the whole stack is built**, never interleaved with the loop. Bottom-up so each layer is reviewed against a base already carrying the fixes below it.
-- **CI is watched per layer**, not only on the top layer, plus one final top-layer settle as the whole-stack gate.
+- **CI is watched per layer**, not only on the top layer. Every layer's fixes are rebased into the layers above before the walk moves up, so the top layer's own CI is the whole-stack gate.
 - **The layer → sub-issue mapping is derived in TypeScript**, by diffing open sub-issues before and after each iteration. Triage is then scoped to that layer's sub-issue, with the parent brief as context rather than scope.
 - **A review comment whose defect originates in a lower layer is reported, not routed.** It is printed in the summary for a human.
 - **No agent pushes, in either mode.** `ralph-ci-prompt.md` becomes commit-only, matching `ralph-review-fix-prompt.md`; the loop owns every push.
 - **Completion is checked in TypeScript before creating a layer**, so a no-work iteration leaves no empty branch dangling. `<promise>COMPLETE</promise>` stays as a secondary stop.
 - **A layer that receives no commit is a hard stop**, as is a layer that exhausts its CI budget — both abort the walk with a printed summary of layer state.
+- **The bottom layer branches from HEAD**, as a single-PR run does; `gh stack init` alone would use the local default branch. Its branch is created with git, then adopted.
+- **The rebase is an explicit `gh stack rebase --upstack --no-trunk`.** Neither `gh stack push` nor `submit` rebases. A conflict is rolled back and stops the walk.
 - **`--stacked` is a `ralph`-only flag.** `brady ralph-review` stays single-PR.
 
 ## Considered Options

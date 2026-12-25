@@ -170,8 +170,10 @@ export function createSkillPr(skill: string, branch: string): string {
 // --- Issues in the current repo --------------------------------------------
 
 /** Open + closed sub-issues of a parent issue in the current repo. */
-export function listSubIssues(issue: number): { number: number; state: string }[] {
-  return ghApiJson<{ number: number; state: string }[]>(
+export function listSubIssues(
+  issue: number,
+): { number: number; title: string; state: string }[] {
+  return ghApiJson<{ number: number; title: string; state: string }[]>(
     `repos/{owner}/{repo}/issues/${issue}/sub_issues`,
   );
 }
@@ -189,54 +191,71 @@ export function getIssueTitle(issue: number): string {
 
 // --- Stacked PRs (`gh stack`, github/gh-stack extension) --------------------
 
+/** Run a `gh stack` command non-interactively; throws when it fails. */
+function ghStack(...args: string[]) {
+  const result = spawnSync("gh", ["stack", ...args], {
+    // No stdin: gh-stack opens an editor or prompts when it thinks it has a terminal.
+    stdio: ["ignore", "inherit", "inherit"],
+    env: { ...process.env, GH_PROMPT_DISABLED: "1" },
+  });
+  if (result.status !== 0) {
+    throw new Error(`\`gh stack ${args.join(" ")}\` failed (exit ${result.status}).`);
+  }
+}
+
 /** Whether the `gh stack` extension is installed. */
 export function hasGhStackExtension(): boolean {
-  const result = spawnSync("gh", ["extension", "list"], {
-    encoding: "utf-8",
-    stdio: "pipe",
-  });
-  return result.status === 0 && /github\/gh-stack/.test(result.stdout);
+  const result = spawnSync("gh", ["extension", "list"], { encoding: "utf-8", stdio: "pipe" });
+  return result.status === 0 && result.stdout.includes("github/gh-stack");
 }
 
-/** Initialise a stack rooted at the repo's default branch. */
-export function stackInit() {
-  const result = spawnSync("gh", ["stack", "init"], { stdio: "inherit" });
-  if (result.status !== 0) {
-    throw new Error("`gh stack init` failed.");
-  }
+/** Start a stack on `base` whose bottom layer is the existing branch `branch`. */
+export function stackInit(base: string, branch: string) {
+  ghStack("init", "--base", base, branch);
 }
 
-/** Add a new layer branch on top of the current stack and check it out. */
+/** Add a layer branch on top of the current stack and check it out. */
 export function stackAddLayer(branch: string) {
-  const result = spawnSync("gh", ["stack", "add", branch], { stdio: "inherit" });
-  if (result.status !== 0) {
-    throw new Error(`\`gh stack add ${branch}\` failed.`);
-  }
+  ghStack("add", branch);
 }
 
-/** Push every layer, opening new PRs as drafts and updating existing ones (base branches, no draft-state change). */
+/** Push every layer, opening a draft PR for any that has none. */
 export function stackSubmitDrafts() {
-  const result = spawnSync("gh", ["stack", "submit", "--auto"], {
-    stdio: "inherit",
-  });
-  if (result.status !== 0) {
-    throw new Error("`gh stack submit` failed.");
-  }
+  ghStack("submit", "--auto");
 }
 
-/** Mark a layer's PR ready for review. */
+/**
+ * Rebase the layers above the checked-out one onto it, then push them. The
+ * rebase is separate because neither push nor submit does it. A conflict is
+ * rolled back, so the branches are left as they were.
+ */
+export function stackRestack() {
+  try {
+    ghStack("rebase", "--upstack", "--no-trunk");
+  } catch (error) {
+    spawnSync("gh", ["stack", "rebase", "--abort"], { stdio: "ignore" });
+    throw new Error(
+      `could not rebase the layers above onto this layer's fixes, likely a conflict. Rebase was rolled back; run \`gh stack rebase --upstack --no-trunk\` to resolve it. ${String(error)}`,
+    );
+  }
+  ghStack("push");
+}
+
+/** Mark a branch's draft PR ready for review. */
 export function markPrReady(branch: string) {
   const result = spawnSync("gh", ["pr", "ready", branch], { stdio: "inherit" });
-  if (result.status !== 0) {
-    throw new Error(`\`gh pr ready ${branch}\` failed.`);
-  }
+  if (result.status !== 0) throw new Error(`\`gh pr ready ${branch}\` failed.`);
 }
 
-/** Push every active branch in the stack, so a fix on one layer rebases the layers above it. */
-export function stackPush() {
-  const result = spawnSync("gh", ["stack", "push"], { stdio: "inherit" });
+/** Replace a PR's title and body. */
+export function describePr(pr: number, title: string, body: string) {
+  const result = spawnSync(
+    "gh",
+    ["api", "-X", "PATCH", `repos/{owner}/{repo}/pulls/${pr}`, "-f", `title=${title}`, "-f", `body=${body}`],
+    { encoding: "utf-8", stdio: "pipe" },
+  );
   if (result.status !== 0) {
-    throw new Error("`gh stack push` failed.");
+    throw new Error(`could not update PR #${pr}: ${result.stderr?.trim() ?? ""}`);
   }
 }
 
@@ -269,34 +288,81 @@ export function getPrHeadSha(branch: string): string | undefined {
   }
 }
 
-/** Whether the PR for a branch has any CI checks reported at all. */
-function hasAnyChecks(branch: string): boolean {
+/** The repo's default branch, e.g. "main". */
+export function getDefaultBranch(): string {
+  return execSync("gh repo view --json defaultBranchRef -q .defaultBranchRef.name", {
+    encoding: "utf-8",
+    stdio: "pipe",
+  }).trim();
+}
+
+/** Open a PR from `head` into `base`. Returns the PR URL; throws on failure. */
+export function createPr(args: {
+  head: string;
+  base: string;
+  title: string;
+  bodyFile: string;
+}): string {
+  const result = spawnSync(
+    "gh",
+    [
+      "pr",
+      "create",
+      "--head",
+      args.head,
+      "--base",
+      args.base,
+      "--title",
+      args.title,
+      "--body-file",
+      args.bodyFile,
+    ],
+    { encoding: "utf-8", stdio: "pipe" },
+  );
+  if (result.status !== 0) {
+    throw new Error(`gh pr create failed: ${result.stderr?.trim() ?? ""}`);
+  }
+  return result.stdout.trim();
+}
+
+/** One check on a PR, as `gh pr checks --json` reports it. */
+export type PrCheck = {
+  name: string;
+  /** pass | fail | pending | skipping | cancel */
+  bucket: string;
+  /** Display name of the workflow the check belongs to. */
+  workflow: string;
+};
+
+/**
+ * The checks on a branch's PR head, or [] when none are reported (yet).
+ * gh exits non-zero while checks are pending or failing, so the JSON is read
+ * regardless of the exit code.
+ */
+export function listPrChecks(branch: string): PrCheck[] {
+  const result = spawnSync(
+    "gh",
+    ["pr", "checks", branch, "--json", "name,bucket,workflow"],
+    { encoding: "utf-8", stdio: "pipe" },
+  );
   try {
-    const output = execSync(
-      `gh pr view ${branch} --json statusCheckRollup -q ".statusCheckRollup | length"`,
-      { encoding: "utf-8", stdio: "pipe" },
-    );
-    return Number(output.trim()) > 0;
+    const parsed = JSON.parse(result.stdout) as unknown;
+    return Array.isArray(parsed) ? (parsed as PrCheck[]) : [];
   } catch {
-    return false;
+    return [];
   }
 }
 
 /**
- * Block until the branch's CI checks finish, streaming gh's live table, then
- * report the verdict: "passing" when every check is green, "none" when the PR
- * has no checks configured, "failing" otherwise.
+ * Display name of a workflow file in the current repo (the `name:` that
+ * checks report under), or undefined when the repo has no such workflow.
  */
-export function watchCiChecks(branch: string): "passing" | "failing" | "none" {
-  const result = spawnSync(
-    "gh",
-    ["pr", "checks", branch, "--watch", "--fail-fast"],
-    { stdio: "inherit", shell: "powershell.exe" },
-  );
-
-  if (result.status === 0) return "passing";
-  if (!hasAnyChecks(branch)) return "none";
-  return "failing";
+export function getWorkflowName(file: string): string | undefined {
+  try {
+    return ghApiJson<{ name: string }>(`repos/{owner}/{repo}/actions/workflows/${file}`).name;
+  } catch {
+    return undefined;
+  }
 }
 
 // --- Automated PR reviews ---------------------------------------------------
@@ -340,7 +406,9 @@ export function getWorkflowRunForSha(
   }
 
   // gh lists newest first, so the first match is the latest attempt for the sha.
-  const run = runs.find((r) => r.headSha === sha);
+  // A skipped run reviewed nothing: it is what a draft guard leaves behind, and
+  // the real run follows on the same sha once the PR is marked ready.
+  const run = runs.find((r) => r.headSha === sha && r.conclusion !== "skipped");
   if (!run) return { status: "missing" };
   if (run.status !== "completed") return { status: "running" };
   return { status: "completed", conclusion: run.conclusion };
@@ -514,4 +582,23 @@ export function listReviewComments(
       url: c.html_url,
       threadId: byComment.get(c.id)?.threadId,
     }));
+}
+
+/**
+ * Every reply on the PR's review threads, keyed by the comment it answers:
+ * parent comment id → reply ids. Compared before and after a fix run, it shows
+ * which threads the agent actually answered.
+ */
+export function listReplyIds(pr: number): Map<number, number[]> {
+  const comments = ghApiJson<GhReviewComment[]>(
+    `repos/{owner}/{repo}/pulls/${pr}/comments --paginate`,
+  );
+  const replies = new Map<number, number[]>();
+  for (const c of comments) {
+    if (c.in_reply_to_id == null) continue;
+    const list = replies.get(c.in_reply_to_id) ?? [];
+    list.push(c.id);
+    replies.set(c.in_reply_to_id, list);
+  }
+  return replies;
 }
