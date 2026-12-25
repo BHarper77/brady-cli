@@ -64,6 +64,24 @@ You'll still be prompted for the destination directory (`.claude/skills/` or `.a
 
 ---
 
+### `brady ralph <issue>`
+
+Work a parent issue's sub-issues autonomously, one fresh `claude -p` per iteration, then open and settle the PR. See `brady ralph --help` for all options.
+
+To run several loops in one repo at once, pass `--worktree` in each terminal:
+
+```sh
+brady ralph 12 --worktree
+brady ralph 15 --worktree
+```
+
+- Each run gets its own worktree at `~/.brady/worktrees/<repo>/issue-<n>`. New branches start from your current `HEAD`; your checkout is untouched and may be dirty.
+- The worktree is removed when the run completes (the branch stays). If the run stops early it is kept, and re-running the same command resumes it. Commit or discard any uncommitted changes there first.
+- Gitignored files such as `.env` are not in a new worktree. List them in a `.worktreeinclude` file (gitignore syntax) at the repo root to have them copied in. The agent installs dependencies itself.
+- Don't run the same issue twice at once: both would share a worktree.
+
+---
+
 ## Local Dev Workflow
 
 ```sh
