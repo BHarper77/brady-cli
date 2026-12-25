@@ -1,8 +1,8 @@
 // ---------------------------------------------------------------------------
-// The review phase: once CI is green, wait for the automated reviewer to finish,
-// triage its comments against the parent issue's brief, then work the ones worth
-// acting on one fresh agent per fix group — the ralph loop, applied to review
-// feedback instead of sub-issues.
+// The review phase: wait for the automated reviewer, triage every open comment
+// against the parent issue's brief, then work the ones worth acting on one
+// fresh agent per fix group, and go again until nothing is open. review-flow.ts
+// decides when to stop; this file does the work.
 // ---------------------------------------------------------------------------
 
 import { spawnSync } from "child_process";
@@ -14,6 +14,7 @@ import REVIEW_FIX_PROMPT from "../ralph-review-fix-prompt.md";
 import REVIEW_TRIAGE_PROMPT from "../ralph-review-triage-prompt.md";
 import { LoadedSkill, loadSkill } from "../skills";
 import { Ledger, delay, enforceBudget, formatDuration, note, runTracked } from "./iteration";
+import { ReviewOutcome, ReviewResult, runReview } from "./review-flow";
 import { Verdict, newlyReplied, parseVerdicts, partitionForResolve } from "./review-gates";
 
 /** How long to wait for the review workflow to queue a run for our head sha. */
@@ -22,6 +23,8 @@ const RUN_APPEARS_TIMEOUT_MS = 3 * 60 * 1000;
 const RUN_COMPLETES_TIMEOUT_MS = 30 * 60 * 1000;
 /** Gap between polls of the workflow run's state. */
 const POLL_INTERVAL_MS = 20_000;
+/** Tries at reading the open comments before giving up on the phase. */
+const READ_ATTEMPTS = 3;
 
 export type ReviewContext = {
   branch: string;
@@ -29,10 +32,10 @@ export type ReviewContext = {
   parentIssue: number;
   /** Workflow file that posts the review, e.g. "claude-code-review.yml". */
   workflow: string;
-  /** How many push → review → fix rounds to run at most. */
+  /** How many fix rounds to run at most, over the whole phase. */
   maxRounds: number;
   ledger: Ledger;
-  /** Run the CI watch/fix loop. Called once, after the last round. */
+  /** Run the CI watch/fix loop. Called each time the review settles. */
   settleCi: () => Promise<void>;
   /**
    * Stop after triage: print the verdicts, post no replies, change no code.
@@ -42,22 +45,11 @@ export type ReviewContext = {
   dryRun?: boolean;
 };
 
-/**
- * Why the review phase stopped. None of these is a failure: `clean` means a
- * round found nothing left to act on, `no-review` that no review was posted to
- * read, `capped` that fixes were applied and pushed but the round budget ran
- * out before the reviewer got to see them, and `dry-run` that triage reported
- * its verdicts and stopped. `aborted` is the one failure: triage produced no
- * usable verdicts, or a review skill could not be read, so nothing past that
- * point can be trusted to act on the comments.
- */
-export type ReviewOutcome = "clean" | "no-review" | "capped" | "dry-run" | "aborted";
-
 /** Triage left the loop nothing it can act on safely. */
 class TriageFailed extends Error {}
 
 /** Shout, because an aborted review leaves real findings unhandled on the PR. */
-function abortReview(ledger: Ledger, reason: string): ReviewOutcome {
+function abortReview(ledger: Ledger, reason: string): "aborted" {
   const text = `\n✗ review ABORTED: ${reason}\n  Unjudged comments were left open on the PR — nothing was resolved for them.`;
   console.error(text);
   ledger.logger?.logLine(text);
@@ -65,23 +57,109 @@ function abortReview(ledger: Ledger, reason: string): ReviewOutcome {
 }
 
 /**
- * Run the review rounds, then get CI green. Review goes first: its fixes change
- * the code, so a CI result from before them says nothing about what merges.
- * CI settles once, at the end, whatever the rounds decided — the run must never
- * end on a red PR. A dry run changes nothing, so it skips CI too.
+ * Review and fix until no comment is open and CI is green, re-reviewing after
+ * every push, CI fixes included. See `runReview` for the stopping rules.
  */
-export async function reviewLoop(ctx: ReviewContext): Promise<ReviewOutcome> {
-  const outcome = await reviewRounds(ctx);
-  if (outcome !== "dry-run") await ctx.settleCi();
-  return outcome;
+export async function reviewLoop(
+  ctx: ReviewContext,
+): Promise<ReviewResult<github.PrReviewComment>> {
+  const result = await runReview<github.PrReviewComment>(
+    {
+      head: () => github.getRemoteHeadSha(ctx.branch),
+      look: (sha) => look(ctx, sha),
+      fix: (round, sha, comments) => fixRound(ctx, round, sha, comments),
+      settleCi: async () => {
+        // A dry run changes nothing, so it must not dispatch CI fixes either.
+        if (!ctx.dryRun) await ctx.settleCi();
+      },
+    },
+    ctx.maxRounds,
+  );
+
+  if (result.outcome === "open") {
+    const text = [
+      `\n⚠ review: ${result.open.length} comment(s) still OPEN on PR #${ctx.pr.number}. Handle them before merging:`,
+      ...result.open.map((c) => `  • ${c.path}:${c.line ?? "?"} ${c.url}`),
+    ].join("\n");
+    console.error(text);
+    ctx.ledger.logger?.logLine(text);
+  } else if (result.outcome === "no-review") {
+    note(ctx.ledger, "\n⚠ review: no comment is open, but the final commit was never reviewed.");
+  }
+  return result;
 }
 
-/**
- * Each round waits for a review of the *current* head sha, triages it, fixes
- * what survives triage, and pushes once. Returns as soon as a round finds
- * nothing worth acting on.
- */
-async function reviewRounds(ctx: ReviewContext): Promise<ReviewOutcome> {
+/** The run log's closing line for a run that got through its review phase. */
+export function describeOutcome(
+  result: { outcome: ReviewOutcome; open: unknown[] } | undefined,
+): string {
+  switch (result?.outcome) {
+    case "aborted":
+      return "review aborted";
+    case "open":
+      return `complete, ${result.open.length} review comment(s) open`;
+    case "no-review":
+      return "complete, final commit not reviewed";
+    default:
+      return "complete";
+  }
+}
+
+/** Wait for the review of `sha`, then read every comment still open on the PR. */
+async function look(
+  ctx: ReviewContext,
+  sha: string | undefined,
+): Promise<{ reviewed: boolean; comments: github.PrReviewComment[] } | "aborted"> {
+  let finished = false;
+  if (sha) {
+    note(ctx.ledger, `\n──────── review of ${sha.slice(0, 7)} on PR #${ctx.pr.number} ────────`);
+    finished = await waitForReviewRun(ctx.ledger, ctx.workflow, sha);
+  } else {
+    note(ctx.ledger, "review: could not read the branch's head sha on the remote.");
+  }
+
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const reviewed =
+        finished && sha !== undefined && github.listReviewsForSha(ctx.pr.number, sha).length > 0;
+      const comments = github.listOpenReviewComments(ctx.pr.number);
+      if (finished && !reviewed) {
+        note(ctx.ledger, "review: the workflow finished but left no review on this commit.");
+      }
+      note(
+        ctx.ledger,
+        comments.length > 0
+          ? `review: ${comments.length} open comment(s).`
+          : "review: no open comments.",
+      );
+      return { reviewed, comments };
+    } catch (error) {
+      if (attempt >= READ_ATTEMPTS) {
+        return abortReview(ctx.ledger, `could not read the PR's comments — ${String(error)}`);
+      }
+      await delay(POLL_INTERVAL_MS);
+    }
+  }
+}
+
+/** The bodies of the reviews on `sha`: context for triage, never worth failing over. */
+function reviewsFor(ctx: ReviewContext, sha: string | undefined): github.PrReview[] {
+  if (!sha) return [];
+  try {
+    return github.listReviewsForSha(ctx.pr.number, sha);
+  } catch (error) {
+    console.error(`review: could not read the review body — ${String(error)}`);
+    return [];
+  }
+}
+
+/** Triage `comments`, run one agent per fix group on the valid ones, push once. */
+async function fixRound(
+  ctx: ReviewContext,
+  round: number,
+  sha: string | undefined,
+  comments: github.PrReviewComment[],
+): Promise<{ unanswered: github.PrReviewComment[] } | "dry-run" | "aborted"> {
   // Preflight checked these, but they are read again here: their bodies are
   // embedded in the prompts, and a skill edited away mid-run must stop the
   // phase rather than send an agent off with no instructions.
@@ -94,185 +172,131 @@ async function reviewRounds(ctx: ReviewContext): Promise<ReviewOutcome> {
     );
   }
 
-  for (let round = 1; round <= ctx.maxRounds; round++) {
+  note(
+    ctx.ledger,
+    `\n──────── review round ${round} (max ${ctx.maxRounds}): ${comments.length} comment(s) to triage ────────`,
+  );
+
+  let verdicts: Map<number, Verdict>;
+  try {
+    verdicts = await triage(ctx, triageSkill, reviewsFor(ctx, sha), comments);
+  } catch (error) {
+    if (error instanceof TriageFailed) return abortReview(ctx.ledger, error.message);
+    throw error;
+  }
+  const judged = comments.map((c) => ({ comment: c, verdict: verdicts.get(c.id) }));
+  const valid = judged.filter((x) => x.verdict?.valid === true);
+
+  note(
+    ctx.ledger,
+    `\nreview: ${valid.length}/${comments.length} comment(s) judged worth acting on.`,
+  );
+  // A dry run is being read for its judgement, so show the dismissals too —
+  // triage waving away a real defect is the failure mode worth catching.
+  for (const { comment, verdict } of ctx.dryRun ? judged : valid) {
+    const mark = verdict?.valid ? "FIX " : "SKIP";
+    const group = verdict?.valid && verdict.group ? ` [${verdict.group}]` : "";
     note(
       ctx.ledger,
-      `\n──────── review round ${round}/${ctx.maxRounds} on PR #${ctx.pr.number} ────────`,
+      `  ${ctx.dryRun ? `${mark} ` : "• "}${comment.path}:${comment.line ?? "?"}${group} — ${verdict?.reason ?? ""}`,
     );
+    if (ctx.dryRun) note(ctx.ledger, `       ${comment.url}`);
+  }
 
-    const sha = github.getPrHeadSha(ctx.branch);
-    if (!sha) {
-      console.error("review: could not read the PR head sha — skipping review.");
-      return "no-review";
-    }
-
-    if (!(await waitForReviewRun(ctx.ledger, ctx.workflow, sha))) return "no-review";
-
-    const reviews = github
-      .listReviewsForSha(ctx.pr.number, sha)
-      .filter((r) => r.state !== "APPROVED" || r.body.trim() !== "");
-
-    if (reviews.length === 0) {
-      note(
-        ctx.ledger,
-        `review: the workflow finished but left no review on ${sha.slice(0, 7)} — nothing to triage.`,
-      );
-      return "no-review";
-    }
-
-    const comments = github.listReviewComments(
-      ctx.pr.number,
-      reviews.map((r) => r.id),
-    );
-
-    if (comments.length === 0) {
-      note(ctx.ledger, "\n✓ review: the reviewer left no comments — PR is clean.");
-      return "clean";
-    }
-
-    note(ctx.ledger, `review: ${comments.length} comment(s) to triage.`);
-
-    let verdicts: Map<number, Verdict>;
-    try {
-      verdicts = await triage(ctx, triageSkill, reviews, comments);
-    } catch (error) {
-      if (error instanceof TriageFailed) return abortReview(ctx.ledger, error.message);
-      throw error;
-    }
-    const judged = comments.map((c) => ({ comment: c, verdict: verdicts.get(c.id) }));
-    const valid = judged.filter((x) => x.verdict?.valid === true);
-
+  if (ctx.dryRun) {
     note(
       ctx.ledger,
-      `\nreview: ${valid.length}/${comments.length} comment(s) judged worth acting on.`,
+      "\n✓ review (dry run): triage only — no replies posted, no code changed.",
     );
-    // A dry run is being read for its judgement, so show the dismissals too —
-    // triage waving away a real defect is the failure mode worth catching.
-    for (const { comment, verdict } of ctx.dryRun ? judged : valid) {
-      const mark = verdict?.valid ? "FIX " : "SKIP";
-      const group = verdict?.valid && verdict.group ? ` [${verdict.group}]` : "";
-      note(
-        ctx.ledger,
-        `  ${ctx.dryRun ? `${mark} ` : "• "}${comment.path}:${comment.line ?? "?"}${group} — ${verdict?.reason ?? ""}`,
-      );
-      if (ctx.dryRun) note(ctx.ledger, `       ${comment.url}`);
-    }
+    return "dry-run";
+  }
 
-    if (ctx.dryRun) {
-      note(
-        ctx.ledger,
-        "\n✓ review (dry run): triage only — no replies posted, no code changed.",
-      );
-      return "dry-run";
-    }
+  // The review-triage skill replies to a dismissal and resolves it itself, so
+  // this is a backstop for the thread it could not close — resolving an
+  // already-resolved thread is a no-op. It runs before any fix, so a later
+  // round never re-triages a comment we have already answered.
+  resolveThreads(
+    ctx.ledger,
+    judged.filter((x) => x.verdict?.valid === false).map((x) => x.comment),
+  );
 
-    // The review-triage skill replies to a dismissal and resolves it itself, so
-    // this is a backstop for the thread it could not close — resolving an
-    // already-resolved thread is a no-op. It runs before any fix, so a later
-    // round never re-triages a comment we have already answered.
-    resolveThreads(
+  if (valid.length === 0) {
+    note(
       ctx.ledger,
-      judged.filter((x) => x.verdict?.valid === false).map((x) => x.comment),
+      "\n✓ review: every comment was explained away — no changes needed.",
+    );
+    return { unanswered: [] };
+  }
+
+  // Comments triage judged to need the same change share one session: one
+  // context read, one build, one test run, rather than one per comment.
+  const groups = groupFixes(valid);
+  if (groups.length < valid.length) {
+    note(
+      ctx.ledger,
+      `review: ${valid.length} comment(s) grouped into ${groups.length} fix session(s).`,
+    );
+  }
+
+  const unaddressed: github.PrReviewComment[] = [];
+  for (const [i, group] of groups.entries()) {
+    const first = group[0]!.comment;
+    const more = group.length > 1 ? ` (+${group.length - 1} more)` : "";
+    note(
+      ctx.ledger,
+      `\n──────── review fix ${i + 1}/${groups.length}: ${first.path}:${first.line ?? "?"}${more} ────────`,
     );
 
-    if (valid.length === 0) {
+    const prompt = REVIEW_FIX_PROMPT.replaceAll("{{PR_NUMBER}}", String(ctx.pr.number))
+      .replaceAll("{{BRANCH}}", ctx.branch)
+      .replaceAll("{{PARENT_ISSUE}}", String(ctx.parentIssue))
+      .replaceAll("{{COMMENT_IDS}}", group.map((x) => x.comment.id).join(", "))
+      .replaceAll("{{COUNT}}", String(group.length))
+      .replaceAll("{{INDEX}}", String(i + 1))
+      .replaceAll("{{TOTAL}}", String(groups.length))
+      .replaceAll("{{COMMENTS}}", renderFixComments(ctx.pr.number, group))
+      .replaceAll("{{SKILL_DIR}}", fixSkill.dir)
+      .replaceAll("{{SKILL_BODY}}", fixSkill.body);
+
+    const ids = group.map((x) => x.comment.id);
+    const before = headSha();
+    const repliesBefore = safeReplyIds(ctx.pr.number);
+    await runTracked(`review fix ${round}.${i + 1}`, prompt, ctx.ledger);
+    enforceBudget(ctx.ledger);
+
+    // Resolve only on evidence the agent dealt with a thread: a commit landed
+    // (one fix group, one commit), or it replied on that thread. An agent
+    // that refused, crashed, or did nothing leaves its threads open — closing
+    // them would bury real findings unaddressed.
+    const committed = headSha() !== before;
+    const repliesAfter = safeReplyIds(ctx.pr.number);
+    const replied =
+      repliesBefore && repliesAfter
+        ? newlyReplied(repliesBefore, repliesAfter, ids)
+        : new Set<number>();
+    const { resolve, leaveOpen } = partitionForResolve(
+      group.map((x) => x.comment),
+      committed,
+      replied,
+    );
+
+    if (!committed) {
+      note(ctx.ledger, `review: comment(s) ${ids.join(", ")} produced no commit.`);
+    }
+    resolveThreads(ctx.ledger, resolve);
+    for (const comment of leaveOpen) {
+      unaddressed.push(comment);
       note(
         ctx.ledger,
-        "\n✓ review: every comment was explained away — no changes needed.",
+        `⚠ review: no commit and no reply for ${comment.path}:${comment.line ?? "?"} (comment ${comment.id}) — leaving its thread open. ${comment.url}`,
       );
-      return "clean";
-    }
-
-    // Comments triage judged to need the same change share one session: one
-    // context read, one build, one test run, rather than one per comment.
-    const groups = groupFixes(valid);
-    if (groups.length < valid.length) {
-      note(
-        ctx.ledger,
-        `review: ${valid.length} comment(s) grouped into ${groups.length} fix session(s).`,
-      );
-    }
-
-    const unaddressed: github.PrReviewComment[] = [];
-    for (const [i, group] of groups.entries()) {
-      const first = group[0]!.comment;
-      const more = group.length > 1 ? ` (+${group.length - 1} more)` : "";
-      note(
-        ctx.ledger,
-        `\n──────── review fix ${i + 1}/${groups.length}: ${first.path}:${first.line ?? "?"}${more} ────────`,
-      );
-
-      const prompt = REVIEW_FIX_PROMPT.replaceAll("{{PR_NUMBER}}", String(ctx.pr.number))
-        .replaceAll("{{BRANCH}}", ctx.branch)
-        .replaceAll("{{PARENT_ISSUE}}", String(ctx.parentIssue))
-        .replaceAll("{{COMMENT_IDS}}", group.map((x) => x.comment.id).join(", "))
-        .replaceAll("{{COUNT}}", String(group.length))
-        .replaceAll("{{INDEX}}", String(i + 1))
-        .replaceAll("{{TOTAL}}", String(groups.length))
-        .replaceAll("{{COMMENTS}}", renderFixComments(ctx.pr.number, group))
-        .replaceAll("{{SKILL_DIR}}", fixSkill.dir)
-        .replaceAll("{{SKILL_BODY}}", fixSkill.body);
-
-      const ids = group.map((x) => x.comment.id);
-      const before = headSha();
-      const repliesBefore = safeReplyIds(ctx.pr.number);
-      await runTracked(`review fix ${round}.${i + 1}`, prompt, ctx.ledger);
-      enforceBudget(ctx.ledger);
-
-      // Resolve only on evidence the agent dealt with a thread: a commit landed
-      // (one fix group, one commit), or it replied on that thread. An agent
-      // that refused, crashed, or did nothing leaves its threads open — closing
-      // them would bury real findings unaddressed.
-      const committed = headSha() !== before;
-      const repliesAfter = safeReplyIds(ctx.pr.number);
-      const replied =
-        repliesBefore && repliesAfter
-          ? newlyReplied(repliesBefore, repliesAfter, ids)
-          : new Set<number>();
-      const { resolve, leaveOpen } = partitionForResolve(
-        group.map((x) => x.comment),
-        committed,
-        replied,
-      );
-
-      if (!committed) {
-        note(ctx.ledger, `review: comment(s) ${ids.join(", ")} produced no commit.`);
-      }
-      resolveThreads(ctx.ledger, resolve);
-      for (const comment of leaveOpen) {
-        unaddressed.push(comment);
-        note(
-          ctx.ledger,
-          `⚠ review: no commit and no reply for ${comment.path}:${comment.line ?? "?"} (comment ${comment.id}) — leaving its thread open. ${comment.url}`,
-        );
-      }
-    }
-
-    if (unaddressed.length > 0) {
-      const text = `\n⚠ review: ${unaddressed.length} valid comment(s) left open unaddressed — the fix agent neither committed nor replied. Handle them by hand.`;
-      console.error(text);
-      ctx.ledger.logger?.logLine(text);
-    }
-
-    // One push per round, not per comment: each push retriggers both CI and the
-    // review workflow, and a round's fixes only make sense reviewed together.
-    if (!pushBranch(ctx.branch)) {
-      note(ctx.ledger, "review: nothing was committed this round — stopping.");
-      return "clean";
-    }
-
-    // The push above retriggers the reviewer, but on the last round nobody is
-    // left to read what it says, so don't pay for the wait.
-    if (round === ctx.maxRounds) {
-      note(
-        ctx.ledger,
-        `\n✓ review: ${ctx.maxRounds} round(s) done — fixes pushed. Any review of them is left for you.`,
-      );
-      return "capped";
     }
   }
 
-  return "capped";
+  // One push per round, not per comment: each push retriggers both CI and the
+  // review workflow, and a round's fixes only make sense reviewed together.
+  pushBranch(ctx.ledger, ctx.branch);
+  return { unanswered: unaddressed };
 }
 
 type Judged = { comment: github.PrReviewComment; verdict: Verdict | undefined };
@@ -311,9 +335,7 @@ function renderFixComments(pr: number, group: Judged[]): string {
     .map(({ comment, verdict }, i) => {
       const location =
         comment.line !== null ? ` line ${comment.line}` : " (line no longer in the diff)";
-      const resolve = comment.threadId
-        ? `gh api graphql -f query='mutation($id:ID!){ resolveReviewThread(input:{threadId:$id}){ thread{ isResolved } } }' -F id=${comment.threadId}`
-        : "# thread id unknown: the loop resolves this one after you finish";
+      const resolve = `gh api graphql -f query='mutation($id:ID!){ resolveReviewThread(input:{threadId:$id}){ thread{ isResolved } } }' -F id=${comment.threadId}`;
 
       return [
         `### Comment ${i + 1} of ${group.length}`,
@@ -352,12 +374,10 @@ function headSha(): string {
 
 /**
  * Mark each comment's thread resolved. Best-effort: a thread we cannot resolve
- * (no thread id, or the API refusing) is a tidiness problem, never a reason to
- * stop the loop.
+ * is a tidiness problem, never a reason to stop the loop.
  */
 function resolveThreads(ledger: Ledger, comments: github.PrReviewComment[]) {
   for (const comment of comments) {
-    if (!comment.threadId) continue;
     try {
       github.resolveReviewThread(comment.threadId);
       note(ledger, `review: resolved thread for ${comment.path}:${comment.line ?? "?"}.`);
@@ -481,9 +501,9 @@ async function triageOnce(
 }
 
 /**
- * Wait for the review workflow's run against `sha` to finish. False means we
- * should skip the review phase entirely: no run ever appeared (the repo has no
- * such workflow, or it does not trigger on this PR), or it never finished.
+ * Wait for the review workflow's run against `sha` to finish. False means this
+ * commit gets no review: no run ever appeared (the repo has no such workflow,
+ * or it does not trigger on this push), or it never finished.
  */
 async function waitForReviewRun(
   ledger: Ledger,
@@ -519,8 +539,8 @@ async function waitForReviewRun(
     if (elapsed > timeout) {
       console.error(
         appeared
-          ? `review: ${workflow} still running after ${formatDuration(elapsed)} — skipping review.`
-          : `review: no ${workflow} run appeared for ${short} within ${formatDuration(elapsed)} — skipping review.`,
+          ? `review: ${workflow} still running after ${formatDuration(elapsed)} — carrying on without it.`
+          : `review: no ${workflow} run appeared for ${short} within ${formatDuration(elapsed)} — carrying on without it.`,
       );
       return false;
     }
@@ -529,24 +549,22 @@ async function waitForReviewRun(
   }
 }
 
-/**
- * Push the branch. False when the round produced no new commits, which means
- * every fix agent talked itself out of its comment — nothing to push, and no
- * point running another round.
- */
-function pushBranch(branch: string): boolean {
+/** Push the branch, unless every fix agent talked itself out of a commit. */
+function pushBranch(ledger: Ledger, branch: string) {
   const ahead = spawnSync(
     "git",
     ["rev-list", "--count", `origin/${branch}..${branch}`],
     { encoding: "utf-8", stdio: "pipe" },
   );
 
-  if (ahead.status === 0 && Number(ahead.stdout.trim()) === 0) return false;
+  if (ahead.status === 0 && Number(ahead.stdout.trim()) === 0) {
+    note(ledger, "review: nothing was committed this round.");
+    return;
+  }
 
   const result = spawnSync("git", ["push", "origin", branch], { stdio: "inherit" });
   if (result.status !== 0) {
     console.error(`review: failed to push branch "${branch}".`);
     process.exit(1);
   }
-  return true;
 }

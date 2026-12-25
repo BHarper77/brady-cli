@@ -59,8 +59,8 @@ program
   .option("--no-review", "Skip the post-ralph automated-review triage/fix step")
   .option(
     "--review-max-rounds <n>",
-    "Maximum push → review → fix rounds",
-    "1",
+    "Maximum review → fix → push rounds before leaving comments open",
+    "10",
   )
   .option(
     "--review-workflow <file>",
@@ -78,13 +78,13 @@ program
   )
   .argument("<issue>", "Parent issue the comments are judged against")
   .option("--dry-run", "Report triage verdicts and stop — no replies, no code changes")
-  .option("--max-rounds <n>", "Maximum review → fix → push rounds", "1")
+  .option("--max-rounds <n>", "Maximum review → fix → push rounds before leaving comments open", "10")
   .option(
     "--workflow <file>",
     "Workflow file that posts the automated review",
     "claude-code-review.yml",
   )
-  .option("--ci-max-iterations <n>", "Maximum CI fix attempts per round", "10")
+  .option("--ci-max-iterations <n>", "Maximum CI fix attempts each time CI is settled", "10")
   .option("-b, --branch <name>", "Branch to review (defaults to the current one)")
   .option("--budget <usd>", "Optional cost ceiling in USD (off by default)")
   .action(ralphReview);
