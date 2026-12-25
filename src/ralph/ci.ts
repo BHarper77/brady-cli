@@ -7,7 +7,7 @@
 import { spawnSync } from "child_process";
 import * as github from "../github";
 import RALPH_CI_PROMPT from "../ralph-ci-prompt.md";
-import { CiState, ciState, isCiCheck } from "./ci-state";
+import { CiState, ciState, isCiCheck, neverStartedReason } from "./ci-state";
 import {
   Ledger,
   buildSummaryTable,
@@ -27,8 +27,9 @@ const CHECKS_APPEAR_TIMEOUT_MS = 2 * 60 * 1000;
  * Watch the branch's CI, dispatching a fresh fix-it iteration on every failure
  * until the checks go green. Each fix agent reads the failing logs, repairs the
  * code, and commits; the loop pushes, CI re-runs, and we watch again. Exits the
- * process if the checks are still red after `maxAttempts` tries. Resolves to
- * "none" when no checks ever reported, so nothing was verified.
+ * process if the checks are still red after `maxAttempts` tries, or at once if
+ * GitHub never started a job, which no commit can fix. Resolves to "none" when
+ * no checks ever reported, so nothing was verified.
  *
  * `reviewWorkflow` is the automated review's workflow file; its checks are
  * not counted as CI.
@@ -58,6 +59,8 @@ export async function watchAndFixCi(
       return "green";
     }
 
+    stopIfNeverStarted(branch, reviewName, ledger);
+
     note(ledger, `\nci: failing — dispatching fix iteration ${i}/${maxAttempts}.`);
 
     const prompt = RALPH_CI_PROMPT.replaceAll("{{PR_NUMBER}}", String(pr))
@@ -75,6 +78,24 @@ export async function watchAndFixCi(
   printSummary(ledger);
   ledger.logger?.writeFooter(buildSummaryTable(ledger), "ci still failing");
   process.exit(1);
+}
+
+/** Exit when GitHub refused to start a CI job, rather than send agents to fix code that never ran. */
+function stopIfNeverStarted(branch: string, reviewName: string | undefined, ledger: Ledger) {
+  for (const check of github.listPrChecks(branch)) {
+    if (check.bucket !== "fail" || !isCiCheck(check, reviewName)) continue;
+    const job = github.getFailedJob(check);
+    const reason = job && neverStartedReason(job);
+    if (!reason) continue;
+
+    note(ledger, `\nStopping: GitHub never started the CI job "${check.name}", so there is no code to fix.`);
+    note(ledger, `GitHub says: ${reason}`);
+    note(ledger, `Once that is sorted, re-run the failed jobs: ${check.link}`);
+    note(ledger, "Then, on this branch, carry on with `brady ralph-review <issue>`, or the same command again for a --stacked run.");
+    printSummary(ledger);
+    ledger.logger?.writeFooter(buildSummaryTable(ledger), "ci never started");
+    process.exit(1);
+  }
 }
 
 /** Current commit on the working branch, used to tell whether an agent committed. */

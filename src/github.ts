@@ -347,6 +347,8 @@ export type PrCheck = {
   bucket: string;
   /** Display name of the workflow the check belongs to. */
   workflow: string;
+  /** Page the check links to; an Actions job's ends in `/job/<id>`. */
+  link: string;
 };
 
 /**
@@ -357,7 +359,7 @@ export type PrCheck = {
 export function listPrChecks(branch: string): PrCheck[] {
   const result = spawnSync(
     "gh",
-    ["pr", "checks", branch, "--json", "name,bucket,workflow"],
+    ["pr", "checks", branch, "--json", "name,bucket,workflow,link"],
     { encoding: "utf-8", stdio: "pipe" },
   );
   try {
@@ -365,6 +367,32 @@ export function listPrChecks(branch: string): PrCheck[] {
     return Array.isArray(parsed) ? (parsed as PrCheck[]) : [];
   } catch {
     return [];
+  }
+}
+
+/** What a failed Actions job left behind, as far as telling whether it ran. */
+export type FailedJob = {
+  steps: unknown[];
+  /** Messages GitHub attached to the job. */
+  annotations: string[];
+};
+
+/**
+ * The Actions job behind a check, or undefined when the check is not an Actions
+ * job or can't be read.
+ */
+export function getFailedJob(check: PrCheck): FailedJob | undefined {
+  const id = check.link.match(/\/actions\/runs\/\d+\/job\/(\d+)/)?.[1];
+  if (!id) return undefined;
+  try {
+    const job = ghApiJson<{ steps?: unknown[] }>(`repos/{owner}/{repo}/actions/jobs/${id}`);
+    // A job's id is also its check run's id.
+    const annotations = ghApiJson<{ message: string }[]>(
+      `repos/{owner}/{repo}/check-runs/${id}/annotations`,
+    );
+    return { steps: job.steps ?? [], annotations: annotations.map((a) => a.message) };
+  } catch {
+    return undefined;
   }
 }
 

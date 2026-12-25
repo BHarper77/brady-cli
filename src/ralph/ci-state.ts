@@ -3,7 +3,7 @@
 // without loading the prompt.
 // ---------------------------------------------------------------------------
 
-import type { PrCheck } from "../github";
+import type { FailedJob, PrCheck } from "../github";
 
 export type CiState = "passing" | "failing" | "pending" | "none";
 
@@ -23,4 +23,15 @@ export function ciState(checks: PrCheck[], ignoreWorkflow?: string): CiState {
   if (ci.some((c) => c.bucket === "fail" || c.bucket === "cancel")) return "failing";
   if (ci.some((c) => c.bucket === "pending")) return "pending";
   return "passing";
+}
+
+/**
+ * GitHub's reason for never starting a failed job (billing, a spending limit),
+ * or undefined when the job ran. No commit can fix one of these. Having no steps
+ * is not enough: a job whose workflow expressions fail to evaluate has none
+ * either, and that is a code fix.
+ */
+export function neverStartedReason(job: FailedJob): string | undefined {
+  if (job.steps.length > 0) return undefined;
+  return job.annotations.find((message) => /\bjob was not started\b/i.test(message));
 }
